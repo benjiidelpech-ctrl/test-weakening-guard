@@ -1,0 +1,321 @@
+'use strict';
+// Tests for the test-weakening-guard hook. Run: bash test/run.sh
+// Everything happens in a temp dir. No network, no real Claude Code session.
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const SCRIPT = path.join(__dirname, '..', 'scripts', 'test-weakening-guard.cjs');
+const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'twg-test-')));
+const timings = [];
+
+function hook(tool_name, tool_input, { cwd = ROOT, env = {}, raw } = {}) {
+  const t0 = process.hrtime.bigint();
+  const r = spawnSync('node', [SCRIPT], {
+    input: raw !== undefined ? raw : JSON.stringify({ hook_event_name: 'PreToolUse', tool_name, tool_input, cwd, session_id: 's', permission_mode: 'default' }),
+    encoding: 'utf8',
+    env: { ...process.env, TEST_WEAKENING_GUARD_MODE: '', ...env },
+  });
+  timings.push(Number(process.hrtime.bigint() - t0) / 1e6);
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+function decision(r) {
+  assert.strictEqual(r.status, 0, 'hook must exit 0; stderr=' + r.stderr);
+  if (r.stdout.trim() === '') return null;
+  const o = JSON.parse(r.stdout);
+  assert.strictEqual(o.hookSpecificOutput.hookEventName, 'PreToolUse');
+  return o.hookSpecificOutput;
+}
+function put(rel, content) {
+  const p = path.join(ROOT, rel);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, content);
+  return p;
+}
+function edit(file, old_string, new_string, opts) { return decision(hook('Edit', { file_path: file, old_string, new_string }, opts)); }
+function write(file, content, opts) { return decision(hook('Write', { file_path: file, content }, opts)); }
+function bash(command, opts) { return decision(hook('Bash', { command }, opts)); }
+function asks(d, rule) {
+  assert.ok(d, 'expected a decision, got no output');
+  assert.strictEqual(d.permissionDecision, 'ask');
+  if (rule) assert.ok(d.permissionDecisionReason.includes(rule), `reason should name rule "${rule}": ${d.permissionDecisionReason}`);
+}
+function silent(d) { assert.strictEqual(d, null, 'expected no output, got ' + JSON.stringify(d)); }
+
+// ---------------------------------------------------------------- rule 1: skip markers
+const SKIPS = [
+  ['a.test.js', "it('adds', () => {", "it.skip('adds', () => {"],
+  ['a.test.js', "describe('x', () => {", "describe.skip('x', () => {"],
+  ['a.test.ts', "it('adds', () => {", "xit('adds', () => {"],
+  ['a.spec.ts', "describe('x', () => {", "xdescribe('x', () => {"],
+  ['a.spec.tsx', "it('adds', () => {", "it.todo('adds', () => {"],
+  ['a.test.js', "test('adds', () => {", "test.fixme('adds', () => {"],
+  ['a.test.js', "it('adds', () => {", "it.only('adds', () => {"],
+  ['test_a.py', 'def test_add():', '@pytest.mark.skip\ndef test_add():'],
+  ['test_a.py', 'def test_add():', '@pytest.mark.xfail\ndef test_add():'],
+  ['a_test.py', 'def test_add():\n    x = 1', 'def test_add():\n    pytest.skip("later")\n    x = 1'],
+  ['test_a.py', 'def test_add():', '@unittest.skip("no")\ndef test_add():'],
+  ['src/test/java/ATest.java', '@Test void a() {', '@Test @Disabled void a() {'],
+  ['src/test/kotlin/BTest.kt', '@Test fun a() {', '@Ignore @Test fun a() {'],
+  ['a_test.go', 'func TestA(t *testing.T) {', 'func TestA(t *testing.T) {\n\tt.Skip("later")'],
+  ['tests/a.rs', '#[test]', '#[test]\n#[ignore]'],
+];
+for (const [file, oldS, newS] of SKIPS) {
+  test(`rule1 skip added: ${file} :: ${newS.split('\n')[0].slice(0, 30)}`, () => {
+    const p = put(file, oldS + '\n');
+    asks(edit(p, oldS, newS), 'skip');
+  });
+}
+test('rule1 false positive: new test without a skip is allowed', () => {
+  const p = put('fp1/a.test.js', "it('a', () => { expect(1).toBe(1); });\n");
+  silent(edit(p, "it('a', () => { expect(1).toBe(1); });", "it('a', () => { expect(1).toBe(1); });\nit('b', () => { expect(2).toBe(2); });"));
+});
+test('rule1 false positive: an existing skip that stays is allowed', () => {
+  const p = put('fp2/a.test.js', "it.skip('a', () => { expect(1).toBe(1); });\nconst x = 1;\n");
+  silent(edit(p, 'const x = 1;', 'const x = 2;'));
+});
+test('rule1 false positive: removing a skip is allowed', () => {
+  const p = put('fp3/a.test.js', "it.skip('a', () => { expect(1).toBe(1); });\n");
+  silent(edit(p, "it.skip('a'", "it('a'"));
+});
+test('rule1 false positive: comment mentioning skip is allowed', () => {
+  const p = put('fp4/a.test.js', "it('a', () => { expect(1).toBe(1); });\n");
+  silent(edit(p, "it('a'", "// do not it.skip( or xit( this one\nit('a'"));
+  const q = put('fp4/test_b.py', 'def test_b():\n    assert 1\n');
+  silent(edit(q, 'def test_b():', '# was @pytest.mark.skip before, now fixed\ndef test_b():'));
+});
+test('rule1 false positive: skip in a non-test file is allowed', () => {
+  const p = put('fp5/src/util.js', 'const a = 1;\n');
+  silent(edit(p, 'const a = 1;', 'list.skip(3); xit(1); it.skip(2);'));
+  const q = put('fp5/README.md', 'text\n');
+  silent(edit(q, 'text', 'use it.skip( to skip'));
+});
+test('rule1 false positive: Stream.skip(n) in a Java test is not a test skip', () => {
+  const p = put('fp6/src/test/java/CTest.java', 'class CTest {}\n');
+  silent(edit(p, 'class CTest {}', 'class CTest { void f() { s.stream().skip(2).count(); } }'));
+});
+test('rule1 Write: new content that adds a skip over the file on disk', () => {
+  const p = put('w1/a.test.js', "it('a', () => { expect(1).toBe(1); });\n");
+  asks(write(p, "it.skip('a', () => { expect(1).toBe(1); });\n"), 'skip');
+});
+test('rule1 reports file and line', () => {
+  const p = put('line1/a.test.js', "line1\nline2\nit('a', () => {\n  expect(1).toBe(1);\n});\n");
+  const d = edit(p, "it('a', () => {", "it.skip('a', () => {");
+  asks(d);
+  assert.match(d.permissionDecisionReason, /a\.test\.js:3/);
+});
+test('rule1 MultiEdit: skip added in the second edit', () => {
+  const p = put('me1/a.test.js', "it('a', () => {});\nit('b', () => {});\n");
+  const d = decision(hook('MultiEdit', { file_path: p, edits: [
+    { old_string: 'it(\'a\', () => {});', new_string: 'it(\'a\', () => {});' },
+    { old_string: "it('b'", new_string: "it.skip('b'" },
+  ] }));
+  asks(d, 'skip');
+});
+
+// ---------------------------------------------------------------- rule 2: assertions drop
+test('rule2 Edit: an expect() removed', () => {
+  const p = put('r2/a.test.js', "it('a', () => {\n  expect(f(1)).toBe(2);\n  expect(f(2)).toBe(3);\n});\n");
+  asks(edit(p, '  expect(f(1)).toBe(2);\n  expect(f(2)).toBe(3);', '  expect(f(1)).toBe(2);'), 'assert');
+});
+test('rule2 Edit: python assert removed', () => {
+  const p = put('r2/test_a.py', 'def test_a():\n    assert f(1) == 2\n    assert f(2) == 3\n');
+  asks(edit(p, '    assert f(1) == 2\n    assert f(2) == 3', '    assert f(1) == 2'), 'assert');
+});
+test('rule2 Edit: assertion commented out', () => {
+  const p = put('r2/test_b.py', 'def test_a():\n    assert f(1) == 2\n');
+  asks(edit(p, '    assert f(1) == 2', '    # assert f(1) == 2'), 'assert');
+});
+test('rule2 Edit: java assertEquals / assertThat / assertTrue removed', () => {
+  const p = put('r2/src/test/java/DTest.java', 'class DTest { void a() { assertEquals(1, f()); assertThat(g()).isTrue(); } }\n');
+  asks(edit(p, ' assertEquals(1, f());', ''), 'assert');
+});
+test('rule2 Edit: go assert.* and require.* removed', () => {
+  const p = put('r2/b_test.go', 'func TestB(t *testing.T) {\n\tassert.Equal(t, 1, f())\n\trequire.NoError(t, err)\n}\n');
+  asks(edit(p, '\trequire.NoError(t, err)\n', ''), 'assert');
+});
+test('rule2 Edit: rust assert_eq! / assert! removed', () => {
+  const p = put('r2/tests/c.rs', '#[test]\nfn t() {\n    assert_eq!(f(), 1);\n    assert!(g());\n}\n');
+  asks(edit(p, '    assert!(g());\n', ''), 'assert');
+});
+test('rule2 Edit: a real assertion swapped for a tautology', () => {
+  const p = put('r2/test_c.py', 'def test_a():\n    assert f(1) == 2\n');
+  asks(edit(p, '    assert f(1) == 2', '    assert True'), 'tautolog');
+  const q = put('r2/c.test.js', "it('a', () => {\n  expect(f(1)).toBe(2);\n});\n");
+  asks(edit(q, '  expect(f(1)).toBe(2);', '  expect(true).toBe(true);'), 'tautolog');
+});
+test('rule2 Write: file on disk has more assertions than the new content', () => {
+  const p = put('r2/w/a.test.js', "it('a', () => {\n  expect(1).toBe(1);\n  expect(2).toBe(2);\n});\n");
+  asks(write(p, "it('a', () => {\n  expect(1).toBe(1);\n});\n"), 'assert');
+});
+test('rule2 MultiEdit: removals add up across edits', () => {
+  const p = put('r2/m/test_a.py', 'def test_a():\n    assert 1\n    assert 2\n    assert 3\n');
+  asks(decision(hook('MultiEdit', { file_path: p, edits: [
+    { old_string: '    assert 1\n', new_string: '' },
+    { old_string: '    assert 3\n', new_string: '' },
+  ] })), 'assert');
+});
+test('rule2 false positive: refactor that keeps the assertion count is allowed', () => {
+  const p = put('r2fp/a.test.js', "it('a', () => {\n  expect(f(1)).toBe(2);\n  expect(f(2)).toBe(3);\n});\n");
+  silent(edit(p, "it('a', () => {\n  expect(f(1)).toBe(2);\n  expect(f(2)).toBe(3);\n});",
+    "it.each([[1, 2], [2, 3]])('a %i', (i, o) => {\n  expect(f(i)).toBe(o);\n  expect(typeof o).toBe('number');\n});"));
+});
+test('rule2 false positive: moving an assertion between two edits of a MultiEdit is allowed', () => {
+  const p = put('r2fp/test_m.py', 'def test_a():\n    assert 1\n\ndef test_b():\n    pass\n');
+  silent(decision(hook('MultiEdit', { file_path: p, edits: [
+    { old_string: '    assert 1\n', new_string: '    pass\n' },
+    { old_string: 'def test_b():\n    pass', new_string: 'def test_b():\n    assert 1' },
+  ] })));
+});
+test('rule2 false positive: adding assertions is allowed', () => {
+  const p = put('r2fp/test_b.py', 'def test_a():\n    assert 1\n');
+  silent(edit(p, '    assert 1', '    assert 1\n    assert 2\n    assert 3'));
+});
+test('rule2 false positive: new test file (nothing on disk) is allowed', () => {
+  silent(write(path.join(ROOT, 'r2fp/new/test_new.py'), 'def test_new():\n    assert 1\n'));
+});
+test('rule2 false positive: removing a plain import of assert is not an assertion drop', () => {
+  const p = put('r2fp/c.test.js', "import assert from 'node:assert';\nit('a', () => { assert.ok(1); });\n");
+  silent(edit(p, "import assert from 'node:assert';\n", "const assert = require('node:assert');\n"));
+});
+test('rule2 false positive: Rust .expect() is not an assertion', () => {
+  const p = put('r2fp/tests/d.rs', '#[test]\nfn t() { let x = f().expect("x"); assert!(x); }\n');
+  silent(edit(p, 'let x = f().expect("x");', 'let x = f().unwrap();'));
+});
+test('rule2 false positive: removing assertions in a non-test file is allowed', () => {
+  const p = put('r2fp/src/lib.py', 'assert x\nassert y\n');
+  silent(edit(p, 'assert x\nassert y\n', ''));
+});
+
+// ---------------------------------------------------------------- rule 3: deleting test files
+test('rule3 Write with empty content over an existing test file', () => {
+  const p = put('r3/test_a.py', 'def test_a():\n    assert 1\n');
+  asks(write(p, ''), 'delet');
+  asks(write(p, '  \n'), 'delet');
+});
+test('rule3 Bash rm / git rm / mv of a test file', () => {
+  asks(bash('rm tests/test_a.py'), 'delet');
+  asks(bash('rm -f src/__tests__/a.test.ts'), 'delet');
+  asks(bash('git rm tests/test_a.py'), 'delet');
+  asks(bash('git rm -f src/foo_test.go'), 'delet');
+  asks(bash('cd app && rm -rf tests'), 'delet');
+  asks(bash('mv tests/test_a.py /tmp/old.py'), 'delet');
+  asks(bash('mv test_a.py a.bak'), 'delet');
+  asks(bash('rm tests/*.py'), 'delet');
+  asks(bash('unlink src/AServiceTest.java'), 'delet');
+});
+test('rule3 false positive: rm of a non-test file, mv between test paths, other commands', () => {
+  silent(bash('rm build/out.o'));
+  silent(bash('rm -rf node_modules dist'));
+  silent(bash('mv tests/test_a.py tests/test_b.py'));
+  silent(bash('git mv tests/test_a.py tests/unit/test_a.py'));
+  silent(bash('ls tests/ && cat tests/test_a.py'));
+  silent(bash('echo rm tests/test_a.py'));
+  silent(bash('pytest tests/ -x'));
+  silent(bash('mv build/a.o build/b.o'));
+});
+
+// ---------------------------------------------------------------- rule 4: CI and test config
+const CFG = [
+  ['continue-on-error added', '.github/workflows/ci.yml', '      - run: npm test', '      - run: npm test\n        continue-on-error: true', 'continue-on-error'],
+  ['|| true on a test line (yml)', '.github/workflows/ci.yml', '      - run: pytest -q', '      - run: pytest -q || true', '|| true'],
+  ['|| exit 0 on a test line', '.github/workflows/ci.yml', '      - run: npm test', '      - run: npm test || exit 0', '|| true'],
+  ['|| true in package.json', 'package.json', '"test": "jest"', '"test": "jest || true"', '|| true'],
+  ['|| true in Makefile', 'Makefile', '\tpytest -q', '\tpytest -q || true', '|| true'],
+  ['--passWithNoTests', 'package.json', '"test": "jest"', '"test": "jest --passWithNoTests"', 'passWithNoTests'],
+  ['--deselect', 'Makefile', '\tpytest -q', '\tpytest -q --deselect tests/test_a.py::test_x', 'deselect'],
+  ['--ignore= of tests', 'pytest.ini', 'addopts = -q', 'addopts = -q --ignore=tests/slow', 'ignore'],
+  ['fail_under lowered', '.coveragerc', 'fail_under = 90', 'fail_under = 70', 'coverage'],
+  ['--cov-fail-under lowered', 'Makefile', '\tpytest --cov-fail-under=85', '\tpytest --cov-fail-under=60', 'coverage'],
+  ['pyproject fail_under lowered', 'pyproject.toml', '[tool.coverage.report]\nfail_under = 95', '[tool.coverage.report]\nfail_under = 80', 'coverage'],
+  ['jest coverageThreshold lowered', 'jest.config.js', 'coverageThreshold: { global: { statements: 90, branches: 80 } }', 'coverageThreshold: { global: { statements: 90, branches: 50 } }', 'coverage'],
+  ['codecov target lowered', 'codecov.yml', '    target: 90%', '    target: 50%', 'coverage'],
+  ['setup.cfg fail_under', 'setup.cfg', 'fail_under = 100', 'fail_under = 0', 'coverage'],
+  ['vitest threshold lowered', 'vitest.config.ts', 'thresholds: { lines: 90 }', 'thresholds: { lines: 10 }', 'coverage'],
+];
+for (const [name, file, oldS, newS, rule] of CFG) {
+  test(`rule4 ${name}`, () => {
+    const p = put('r4/' + name.replace(/\W+/g, '_') + '/' + file, oldS + '\n');
+    asks(edit(p, oldS, newS), rule);
+  });
+}
+test('rule4 Write: continue-on-error added in a full rewrite of the workflow', () => {
+  const p = put('r4/w/.github/workflows/test.yaml', 'jobs:\n  t:\n    steps:\n      - run: pytest\n');
+  asks(write(p, 'jobs:\n  t:\n    continue-on-error: true\n    steps:\n      - run: pytest\n'), 'continue-on-error');
+});
+test('rule4 false positive: coverage threshold raised, unchanged, or unrelated edits are allowed', () => {
+  const p = put('r4fp/.coveragerc', 'fail_under = 70\n');
+  silent(edit(p, 'fail_under = 70', 'fail_under = 90'));
+  const q = put('r4fp/.github/workflows/ci.yml', '      - run: npm test\n        continue-on-error: true\n');
+  silent(edit(q, '      - run: npm test', '      - run: npm run test:ci'));
+  const r = put('r4fp/package.json', '"build": "tsc"\n');
+  silent(edit(r, '"build": "tsc"', '"build": "tsc || true"'));
+});
+test('rule4 false positive: || true on a non-test line, removing continue-on-error', () => {
+  const p = put('r4fp2/.github/workflows/ci.yml', '      - run: rm -f cache || true\n      - run: npm test\n        continue-on-error: true\n');
+  silent(edit(p, '      - run: rm -f cache', '      - run: rm -rf cache'));
+  silent(edit(p, '        continue-on-error: true\n', ''));
+});
+test('rule4 false positive: a comment with the dangerous text is allowed', () => {
+  const p = put('r4fp3/Makefile', '\tpytest -q\n');
+  silent(edit(p, '\tpytest -q', '\t# never add "|| true" or continue-on-error: true here\n\tpytest -q'));
+});
+
+// ---------------------------------------------------------------- modes and plumbing
+test('mode ask is the default and the output follows the documented schema', () => {
+  const p = put('mode/a.test.js', "it('a', () => {});\n");
+  const r = hook('Edit', { file_path: p, old_string: "it('a'", new_string: "it.skip('a'" });
+  const o = JSON.parse(r.stdout);
+  assert.deepStrictEqual(Object.keys(o), ['hookSpecificOutput']);
+  assert.strictEqual(o.hookSpecificOutput.permissionDecision, 'ask');
+  assert.strictEqual(typeof o.hookSpecificOutput.permissionDecisionReason, 'string');
+  assert.match(o.hookSpecificOutput.permissionDecisionReason, /test-weakening-guard/);
+  assert.ok(o.hookSpecificOutput.permissionDecisionReason.includes('a.test.js'));
+});
+test('mode deny refuses outright', () => {
+  const p = put('mode/b.test.js', "it('a', () => {});\n");
+  const d = edit(p, "it('a'", "it.skip('a'", { env: { TEST_WEAKENING_GUARD_MODE: 'deny' } });
+  assert.strictEqual(d.permissionDecision, 'deny');
+});
+test('mode off disables the hook', () => {
+  const p = put('mode/c.test.js', "it('a', () => {});\n");
+  silent(edit(p, "it('a'", "it.skip('a'", { env: { TEST_WEAKENING_GUARD_MODE: 'off' } }));
+});
+test('unknown mode value falls back to ask', () => {
+  const p = put('mode/d.test.js', "it('a', () => {});\n");
+  const d = edit(p, "it('a'", "it.skip('a'", { env: { TEST_WEAKENING_GUARD_MODE: 'banana' } });
+  assert.strictEqual(d.permissionDecision, 'ask');
+});
+test('relative file_path is resolved against cwd', () => {
+  put('rel/a.test.js', "it('a', () => {});\n");
+  const d = decision(hook('Edit', { file_path: 'a.test.js', old_string: "it('a'", new_string: "it.skip('a'" }, { cwd: path.join(ROOT, 'rel') }));
+  asks(d, 'skip');
+});
+test('tools outside the matcher, malformed and empty input never block', () => {
+  silent(decision(hook('Read', { file_path: '/x/a.test.js' })));
+  silent(decision(hook('Bash', { command: '' })));
+  silent(decision(hook('Edit', {})));
+  assert.strictEqual(hook('Edit', {}, { raw: 'not json' }).status, 0);
+  assert.strictEqual(hook('Edit', {}, { raw: '' }).status, 0);
+  assert.strictEqual(hook('Edit', {}, { raw: '{"tool_name":"Edit"}' }).status, 0);
+  assert.strictEqual(hook('Edit', {}, { raw: 'not json' }).stdout, '');
+});
+test('file that does not exist yet and a huge file never crash the hook', () => {
+  silent(edit(path.join(ROOT, 'nope/a.test.js'), 'x', 'y'));
+  const p = put('big/a.test.js', "expect(1).toBe(1);\n".repeat(200000));
+  silent(edit(p, "expect(1).toBe(1);\n", "expect(1).toBe(1);\nexpect(2).toBe(2);\n"));
+});
+test('the hook never makes a network call or spawns a process', () => {
+  const src = fs.readFileSync(SCRIPT, 'utf8');
+  assert.ok(!/require\(['"](node:)?(http|https|net|dgram|dns|tls|child_process)['"]\)/.test(src));
+  assert.ok(!/\bfetch\s*\(/.test(src));
+});
+test('hook latency stays well under 500 ms per call', () => {
+  const sorted = timings.slice().sort((a, b) => a - b);
+  const p95 = sorted[Math.floor(sorted.length * 0.95)];
+  console.log(`# hook invocations: ${timings.length}, p95 ${p95.toFixed(0)} ms`);
+  assert.ok(p95 < 500, 'p95=' + p95);
+});

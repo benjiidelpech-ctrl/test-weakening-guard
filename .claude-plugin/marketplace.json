@@ -1,0 +1,12 @@
+{
+  "name": "test-weakening-guard",
+  "description": "A Claude Code hook that asks you before tests are weakened.",
+  "owner": { "name": "benjiidelpech-ctrl" },
+  "plugins": [
+    {
+      "name": "test-weakening-guard",
+      "source": "./",
+      "description": "Asks you before Claude Code skips, deletes or loosens tests to make them pass."
+    }
+  ]
+}
