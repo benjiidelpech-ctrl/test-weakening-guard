@@ -308,6 +308,37 @@ test('file that does not exist yet and a huge file never crash the hook', () => 
   const p = put('big/a.test.js', "expect(1).toBe(1);\n".repeat(200000));
   silent(edit(p, "expect(1).toBe(1);\n", "expect(1).toBe(1);\nexpect(2).toBe(2);\n"));
 });
+test('the decision header does not claim the code was not fixed', () => {
+  const f = put('hdr/a.test.js', "it('x', () => {\n  expect(1).toBe(1);\n});\n");
+  const r = hook('Edit', { file_path: f, old_string: "  expect(1).toBe(1);\n", new_string: '' });
+  const d = decision(r);
+  assert.ok(d && d.permissionDecisionReason.startsWith('test-weakening-guard: this change weakens tests:'), d && d.permissionDecisionReason);
+  assert.ok(!/instead of fixing/.test(d.permissionDecisionReason));
+  const dd = decision(hook('Edit', { file_path: f, old_string: "  expect(1).toBe(1);\n", new_string: '' }, { env: { TEST_WEAKENING_GUARD_MODE: 'deny' } }));
+  assert.ok(!/instead of fixing/.test(dd.permissionDecisionReason));
+});
+function notice(r) {
+  assert.strictEqual(r.status, 0, 'hook must exit 0');
+  const o = JSON.parse(r.stdout);
+  assert.strictEqual(o.hookSpecificOutput, undefined, 'a notice must not carry a permission decision');
+  return o.systemMessage;
+}
+test('a Write over 2 MB is reported as not analysed, without blocking', () => {
+  const big = "expect(1).toBe(1);\n".repeat(120000); // > 2 MB
+  const p = put('big2/b.test.js', big);
+  const m = notice(hook('Write', { file_path: p, content: big.replace('expect(1)', 'it.skip(1)') }));
+  assert.ok(/not analysed: file larger than 2 MB/.test(m), m);
+});
+test('an Edit over 2 MB is reported as not analysed, without blocking', () => {
+  const p = put('big2/c.test.js', 'expect(1).toBe(1);\n');
+  const old = 'expect(1).toBe(1);\n'.repeat(120000);
+  const m = notice(hook('Edit', { file_path: p, old_string: old, new_string: '' }));
+  assert.ok(/not analysed: file larger than 2 MB/.test(m), m);
+});
+test('a file under 2 MB still gets no notice', () => {
+  const p = put('big2/d.test.js', 'expect(1).toBe(1);\n'.repeat(1000));
+  silent(edit(p, 'expect(1).toBe(1);\n', 'expect(1).toBe(1);\nexpect(2).toBe(2);\n'));
+});
 test('the hook never makes a network call or spawns a process', () => {
   const src = fs.readFileSync(SCRIPT, 'utf8');
   assert.ok(!/require\(['"](node:)?(http|https|net|dgram|dns|tls|child_process)['"]\)/.test(src));

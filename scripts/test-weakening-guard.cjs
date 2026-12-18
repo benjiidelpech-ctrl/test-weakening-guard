@@ -13,6 +13,7 @@ const path = require('node:path');
 const NAME = 'test-weakening-guard';
 const MAX_READ = 8 * 1024 * 1024; // never read more than 8 MB from disk
 const MAX_ANALYSE = 2 * 1024 * 1024; // never analyse more than 2 MB of text
+const notices = []; // non-blocking "not analysed" messages shown to the user
 
 // ------------------------------------------------------------------ path heuristics
 const IGNORED_DIRS = /(^|\/)(node_modules|\.git|vendor|dist|build|target|__pycache__|\.pytest_cache|\.venv|venv|site-packages|coverage)(\/|$)/;
@@ -163,7 +164,8 @@ function locate(f, oldText, newText) {
 function readDisk(file) {
   try {
     const st = fs.statSync(file);
-    if (!st.isFile() || st.size > MAX_READ) return null;
+    if (!st.isFile()) return null;
+    if (st.size > MAX_READ) { notices.push(`${display(file, process.cwd())}: not analysed: file larger than 8 MB`); return null; }
     return fs.readFileSync(file, 'utf8');
   } catch { return null; }
 }
@@ -194,7 +196,7 @@ function analyseFileChange(toolName, input, cwd) {
       findings.push({ file: shown, line: 1, rule: 'test file deleted (emptied by Write)', snippet: '' });
       return findings;
     }
-    if (disk.length > MAX_ANALYSE || content.length > MAX_ANALYSE) return [];
+    if (disk.length > MAX_ANALYSE || content.length > MAX_ANALYSE) { notices.push(`${display(file, cwd)}: not analysed: file larger than 2 MB`); return []; }
     for (const f of analysePair(disk, content, kinds)) {
       const loc = locate(f, disk, content);
       findings.push({ file: shown, line: loc.index + 1, rule: f.rule, snippet: loc.snippet });
@@ -208,7 +210,7 @@ function analyseFileChange(toolName, input, cwd) {
   if (!pairs.length) return [];
   const oldAll = pairs.map((e) => e.old_string).join('\n');
   const newAll = pairs.map((e) => e.new_string).join('\n');
-  if (oldAll.length > MAX_ANALYSE || newAll.length > MAX_ANALYSE) return [];
+  if (oldAll.length > MAX_ANALYSE || newAll.length > MAX_ANALYSE) { notices.push(`${shown}: not analysed: file larger than 2 MB`); return []; }
   for (const f of analysePair(oldAll, newAll, kinds)) {
     // Report the first edit that contributes to this finding.
     let at = pairs[0], loc = locate(f, at.old_string, at.new_string);
@@ -286,10 +288,17 @@ function main() {
   let payload;
   try { payload = JSON.parse(fs.readFileSync(0, 'utf8')); } catch { return; }
   const findings = decide(payload);
-  if (!findings) return;
+  if (!findings) {
+    if (notices.length) {
+      const msg = `${NAME}: ${notices.join('; ')}`;
+      process.stderr.write(msg + '\n');
+      process.stdout.write(JSON.stringify({ systemMessage: msg }));
+    }
+    return;
+  }
   const lines = findings.map((f) => `- ${f.file}${f.line ? ':' + f.line : ''}  [${f.rule}]${f.snippet ? '  ' + f.snippet : ''}`);
   const decision = mode === 'deny' ? 'deny' : 'ask';
-  const reason = `${NAME}: this change weakens tests instead of fixing code.\n${lines.join('\n')}\n` +
+  const reason = `${NAME}: this change weakens tests:\n${lines.join('\n')}\n` +
     (decision === 'ask'
       ? 'Approve only if you intended it. TEST_WEAKENING_GUARD_MODE=deny refuses outright, =off disables the hook.'
       : 'Refused by TEST_WEAKENING_GUARD_MODE=deny. Fix the code, not the test, or ask the user to change the mode.');

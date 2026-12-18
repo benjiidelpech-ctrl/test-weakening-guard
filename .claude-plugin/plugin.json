@@ -1,6 +1,6 @@
 {
   "name": "test-weakening-guard",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Stops Claude Code from weakening tests to make them pass: asks you before it adds a skip, drops assertions, deletes a test file or loosens CI and coverage.",
   "author": { "name": "benjiidelpech-ctrl" },
   "homepage": "https://github.com/benjiidelpech-ctrl/test-weakening-guard",

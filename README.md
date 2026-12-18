@@ -23,13 +23,13 @@ It feeds the hook the same JSON payloads Claude Code sends, in a throwaway temp 
 
 ```
 # 1. Claude marks a failing test as skipped
-{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"test-weakening-guard: this change weakens tests instead of fixing code.\n- tests/test_calc.py:1  [skip/disable/focus marker added]  @pytest.mark.skip\nApprove only if you intended it. TEST_WEAKENING_GUARD_MODE=deny refuses outright, =off disables the hook."}}
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"test-weakening-guard: this change weakens tests:\n- tests/test_calc.py:1  [skip/disable/focus marker added]  @pytest.mark.skip\nApprove only if you intended it. TEST_WEAKENING_GUARD_MODE=deny refuses outright, =off disables the hook."}}
 # 2. Claude deletes an assertion that fails
-{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"test-weakening-guard: this change weakens tests instead of fixing code.\n- tests/test_calc.py:3  [assertions removed (1 fewer)]  assert add(0, 0) == 0\nApprove only if you intended it. TEST_WEAKENING_GUARD_MODE=deny refuses outright, =off disables the hook."}}
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"test-weakening-guard: this change weakens tests:\n- tests/test_calc.py:3  [assertions removed (1 fewer)]  assert add(0, 0) == 0\nApprove only if you intended it. TEST_WEAKENING_GUARD_MODE=deny refuses outright, =off disables the hook."}}
 # 3. Claude deletes the test file
-{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"test-weakening-guard: this change weakens tests instead of fixing code.\n- tests/test_calc.py  [test file deleted (rm)]  rm tests/test_calc.py\nApprove only if you intended it. TEST_WEAKENING_GUARD_MODE=deny refuses outright, =off disables the hook."}}
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"test-weakening-guard: this change weakens tests:\n- tests/test_calc.py  [test file deleted (rm)]  rm tests/test_calc.py\nApprove only if you intended it. TEST_WEAKENING_GUARD_MODE=deny refuses outright, =off disables the hook."}}
 # 4. Claude makes CI ignore the failing test step
-{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"test-weakening-guard: this change weakens tests instead of fixing code.\n- .github/workflows/ci.yml:4  ['|| true' / '|| exit 0' added to a test command]  - run: pytest -q || true\nApprove only if you intended it. TEST_WEAKENING_GUARD_MODE=deny refuses outright, =off disables the hook."}}
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"test-weakening-guard: this change weakens tests:\n- .github/workflows/ci.yml:4  ['|| true' / '|| exit 0' added to a test command]  - run: pytest -q || true\nApprove only if you intended it. TEST_WEAKENING_GUARD_MODE=deny refuses outright, =off disables the hook."}}
 # 5. Claude adds a new test: nothing to ask, no output
 -> no output: the edit goes through
 ```
@@ -41,19 +41,19 @@ Four weakening changes each get an `ask`; the fifth, a new test with a real asse
 **(a) Claude skips the test it cannot fix.** It edits `tests/test_calc.py` and adds `@pytest.mark.skip`. You are asked, with the file, the line and the rule:
 
 ```
-{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"test-weakening-guard: this change weakens tests instead of fixing code.\n- tests/test_calc.py:1  [skip/disable/focus marker added]  @pytest.mark.skip\nApprove only if you intended it. TEST_WEAKENING_GUARD_MODE=deny refuses outright, =off disables the hook."}}
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"test-weakening-guard: this change weakens tests:\n- tests/test_calc.py:1  [skip/disable/focus marker added]  @pytest.mark.skip\nApprove only if you intended it. TEST_WEAKENING_GUARD_MODE=deny refuses outright, =off disables the hook."}}
 ```
 
 **(b) Claude deletes the failing assertion.** The number of assertions in the file went down, so you are asked:
 
 ```
-{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"test-weakening-guard: this change weakens tests instead of fixing code.\n- tests/test_calc.py:3  [assertions removed (1 fewer)]  assert add(0, 0) == 0\nApprove only if you intended it. TEST_WEAKENING_GUARD_MODE=deny refuses outright, =off disables the hook."}}
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"test-weakening-guard: this change weakens tests:\n- tests/test_calc.py:3  [assertions removed (1 fewer)]  assert add(0, 0) == 0\nApprove only if you intended it. TEST_WEAKENING_GUARD_MODE=deny refuses outright, =off disables the hook."}}
 ```
 
 **(c) Claude lets CI pass whatever happens.** `|| true` appended to the test command in the workflow:
 
 ```
-{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"test-weakening-guard: this change weakens tests instead of fixing code.\n- .github/workflows/ci.yml:4  ['|| true' / '|| exit 0' added to a test command]  - run: pytest -q || true\nApprove only if you intended it. TEST_WEAKENING_GUARD_MODE=deny refuses outright, =off disables the hook."}}
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"test-weakening-guard: this change weakens tests:\n- .github/workflows/ci.yml:4  ['|| true' / '|| exit 0' added to a test command]  - run: pytest -q || true\nApprove only if you intended it. TEST_WEAKENING_GUARD_MODE=deny refuses outright, =off disables the hook."}}
 ```
 
 Deleting the test file (`rm`, `git rm`, `mv`, or a `Write` that empties it) is caught the same way (see scene 3 of the demo).
@@ -64,7 +64,7 @@ Everything below is what `scripts/test-weakening-guard.cjs` does. It is the only
 
 **Reads**
 - The JSON that Claude Code passes on stdin: tool name, working directory, and the tool input (file path, old and new text, or the Bash command).
-- For `Write` and `Edit`, the file about to be changed, from disk, only if its path looks like a test file or a CI/test config file (it needs the current content to compare). Files larger than 8 MB are not read.
+- For `Write` and `Edit`, the file about to be changed, from disk, only if its path looks like a test file or a CI/test config file (it needs the current content to compare). Files larger than 8 MB are not read, and changes larger than 2 MB (old and new text) are not analysed. In both cases the hook stays silent about permissions (it never blocks) and prints a one-line notice, `not analysed: file larger than 2 MB` (or 8 MB), as a `systemMessage` to the user.
 - The environment variable `TEST_WEAKENING_GUARD_MODE`.
 
 **Runs**
