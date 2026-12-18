@@ -144,3 +144,7 @@ The plugin stores nothing, so there is nothing else to delete.
 ## License and support
 
 See `LICENSE.txt`. Support and bug reports: https://github.com/benjiidelpech-ctrl/test-weakening-guard/issues
+
+---
+
+More small tools for Claude Code: https://runtally-tools.bdelpech.chatgpt.site/?via=cc-plugin
