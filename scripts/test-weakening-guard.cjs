@@ -121,11 +121,11 @@ function analysePair(oldText, newText, kinds) {
   const found = [];
   if (kinds.test) {
     const ds = countMatches(n, SKIP_RE) - countMatches(o, SKIP_RE);
-    if (ds > 0) found.push({ rule: 'skip/disable/focus marker added', delta: ds, probe: SKIP_RE, side: 'new' });
+    if (ds > 0) found.push({ rule: 'skip/disable/focus marker added', delta: ds, probe: SKIP_RE, side: 'new', exact: true });
     const da = countMatches(n, ASSERT_RE) - countMatches(o, ASSERT_RE);
-    if (da < 0) found.push({ rule: `assertions removed (${-da} fewer)`, delta: da, probe: ASSERT_RE, side: 'old' });
+    if (da < 0) found.push({ rule: `assertions removed (${-da} fewer)`, delta: da, probe: ASSERT_RE, side: 'old', exact: true });
     const dt = countMatches(n, TAUTOLOGY_RE) - countMatches(o, TAUTOLOGY_RE);
-    if (dt > 0) found.push({ rule: 'tautological assertion added (always true)', delta: dt, probe: TAUTOLOGY_RE, side: 'new' });
+    if (dt > 0) found.push({ rule: 'tautological assertion added (always true)', delta: dt, probe: TAUTOLOGY_RE, side: 'new', exact: true });
   }
   if (kinds.config) {
     const orTrue = (lines) => lines.filter((l) => OR_TRUE.test(l) && TEST_WORDS.test(l)).length;
@@ -173,7 +173,7 @@ function display(file, cwd) {
 
 // A finding with the lines it cites, or with no line and the reason when the two texts could not be aligned.
 function located(file, f, loc) {
-  if (loc.unaligned) return { file, line: null, note: 'line not shown: file too different to align', rule: f.rule, snippet: '' };
+  if (loc.unaligned) return { file, line: null, note: loc.note, rule: f.rule, snippet: '' };
   return { file, line: loc.index + 1, lines: loc.lines.map((i) => i + 1), rule: f.rule, snippet: loc.snippet };
 }
 
@@ -245,7 +245,7 @@ function analyseFileChange(toolName, input, cwd) {
           : `${rule} (per occurrence; occurrences not counted)`;
       }
       const out = { file: shown, rule, snippet: loc.snippet };
-      if (loc.unaligned) { out.line = null; out.note = 'line not shown: file too different to align'; }
+      if (loc.unaligned) { out.line = null; out.note = loc.note; }
       else if (bigFile) { out.line = null; out.note = 'line not shown: file over 8 MB not read'; }
       else {
         const pos = disk !== null ? disk.indexOf(at.old_string) : -1;
@@ -272,16 +272,35 @@ function applyEdits(text, pairs) {
   return { text: cur };
 }
 
-// Aligns two line arrays with a shortest edit script (Myers) and returns the indexes of the lines that are not
+// Aligns two line arrays with a shortest edit script (Myers), comparing lines without their surrounding whitespace
+// (so a re-indented or CRLF line is the same line) and returns the indexes of the lines that are not
 // shared: rem in `a`, add in `b`. Cost grows with the number of differing lines, not with the file size, so two
 // edits at opposite ends of a large file are aligned exactly. Returns null when the two arrays are too different
 // to align within the budget: the caller then shows no line instead of guessing one.
 const MAX_EDITS = 1500, MAX_WORK = 3e7;
-function diffTouched(a, b) {
+// An assertion or skip marker is compared together with the code line above it, so two identical assertions in
+// different tests are different lines and cannot be paired with each other by the alignment.
+const PROBES = [...SKIP_RE, ...ASSERT_RE, ...TAUTOLOGY_RE];
+function keyed(lines) {
+  const code = codeLines(lines.join('\n'));
+  let anchor = '';
+  return lines.map((l, i) => {
+    const c = code[i];
+    if (c.trim() === '') return l.trim();
+    if (lineIndexes([c], PROBES).length) return l.trim() + '\u0000' + anchor;
+    anchor = c.trim();
+    return l.trim();
+  });
+}
+function diffTouched(a0, b0) {
+  const a = keyed(a0), b = keyed(b0);
+  return diffOnce(a, b);
+}
+function diffOnce(a, b) {
   let lo = 0;
-  while (lo < a.length && lo < b.length && a[lo] === b[lo]) lo++;
+  while (lo < a.length && lo < b.length && a[lo].trim() === b[lo].trim()) lo++;
   let ea = a.length, eb = b.length;
-  while (ea > lo && eb > lo && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
+  while (ea > lo && eb > lo && a[ea - 1].trim() === b[eb - 1].trim()) { ea--; eb--; }
   const rem = new Set(), add = new Set();
   const n = ea - lo, m = eb - lo;
   if (n === 0 || m === 0) {
@@ -292,8 +311,8 @@ function diffTouched(a, b) {
   const ids = new Map();
   const id = (l) => { let v = ids.get(l); if (v === undefined) { v = ids.size; ids.set(l, v); } return v; };
   const A = new Int32Array(n), B = new Int32Array(m);
-  for (let i = 0; i < n; i++) A[i] = id(a[lo + i]);
-  for (let j = 0; j < m; j++) B[j] = id(b[lo + j]);
+  for (let i = 0; i < n; i++) A[i] = id(a[lo + i].trim());
+  for (let j = 0; j < m; j++) B[j] = id(b[lo + j].trim());
   const max = Math.min(n + m, MAX_EDITS), off = max + 1;
   const v = new Int32Array(2 * max + 3), trace = [];
   let work = 0, found = -1;
@@ -323,28 +342,112 @@ function diffTouched(a, b) {
   return { rem, add };
 }
 
-// The lines to cite for a finding: among the lines the change touched (removed ones for removals, written ones
-// for additions) the ones that match the rule, minus those the change put back unchanged on the other side.
-// At most as many as the net change. `touched` comes from diffTouched, so the position decides, not the text; with none, no line is cited.
-function cite(f, oldText, newText, touched) {
-  if (!touched) return { index: -1, lines: [], snippet: '', unaligned: true };
-  const oldC = codeLines(oldText), newC = codeLines(newText);
-  const hit = (l) => lineIndexes([l], f.probe).length > 0;
-  const mine = f.side === 'old' ? { c: oldC, set: touched.rem } : { c: newC, set: touched.add };
-  const other = f.side === 'old' ? { c: newC, set: touched.add } : { c: oldC, set: touched.rem };
-  const back = new Map();
-  for (const i of other.set) if (hit(other.c[i])) { const k = other.c[i].trim(); back.set(k, (back.get(k) || 0) + 1); }
-  const kept = [];
-  for (const i of [...mine.set].sort((x, y) => x - y)) {
-    if (!hit(mine.c[i])) continue;
-    const k = mine.c[i].trim();
-    if (back.get(k) > 0) { back.set(k, back.get(k) - 1); continue; }
-    kept.push(i);
+const NOTE_FAR = 'line not shown: file too different to align';
+const NOTE_AMBIGUOUS = 'line not shown: several identical or edited lines, cannot tell which one changed';
+const noLine = (note) => ({ index: -1, lines: [], snippet: '', unaligned: true, note });
+
+// The runs of changed lines between two matched lines: { r: removed indexes, a: written indexes }.
+function hunksOf(na, nb, t) {
+  const hs = []; let i = 0, j = 0;
+  while (i < na || j < nb) {
+    if ((i < na && t.rem.has(i)) || (j < nb && t.add.has(j))) {
+      const h = { r: [], a: [] };
+      for (let moved = true; moved;) {
+        moved = false;
+        while (i < na && t.rem.has(i)) { h.r.push(i++); moved = true; }
+        while (j < nb && t.add.has(j)) { h.a.push(j++); moved = true; }
+      }
+      hs.push(h);
+    } else { i++; j++; }
   }
-  const limit = Math.max(1, Math.abs(f.delta || 1));
-  const lines = kept.slice(0, limit);
-  if (!lines.length) return { index: -1, lines: [], snippet: '', unaligned: true }; // never a line guessed from text
-  return { index: lines[0], lines, snippet: mine.c[lines[0]].trim().slice(0, 90) };
+  return hs;
+}
+
+// The lines to cite for a finding, decided by position (the alignment in `touched`), never by text alone.
+// Counted rules (assertions, skips, tautologies): a cited line is never one whose assertion still exists after the
+// change, whether it was moved, edited in place or re-indented. A hunk that rewrites such lines (some written for
+// some removed) or an identical line that may or may not be the moved one cannot be told apart, so nothing is cited.
+function cite(f, oldText, newText, touched) {
+  if (!touched) return noLine(NOTE_FAR);
+  const oldC = codeLines(oldText), newC = codeLines(newText);
+  const w = (l) => countMatches([l], f.probe);
+  const hit = (l) => lineIndexes([l], f.probe).length > 0;
+  const mine = f.side === 'old' ? { c: oldC, k: 'r', set: touched.rem } : { c: newC, k: 'a', set: touched.add };
+  const other = f.side === 'old' ? { c: newC, k: 'a', set: touched.add } : { c: oldC, k: 'r', set: touched.rem };
+  if (!f.exact) { // configuration rules: lines that match the rule, minus those put back identically on the other side
+    const back = new Map();
+    for (const i of other.set) if (hit(other.c[i])) { const k = other.c[i].trim(); back.set(k, (back.get(k) || 0) + 1); }
+    const kept = [];
+    for (const i of [...mine.set].sort((x, y) => x - y)) {
+      if (!hit(mine.c[i])) continue;
+      const k = mine.c[i].trim();
+      if (back.get(k) > 0) { back.set(k, back.get(k) - 1); continue; }
+      kept.push(i);
+    }
+    const lines = kept.slice(0, Math.max(1, Math.abs(f.delta || 1)));
+    if (!lines.length) return noLine(NOTE_AMBIGUOUS);
+    return { index: lines[0], lines, snippet: mine.c[lines[0]].trim().slice(0, 90) };
+  }
+  const keysOld = keyed(String(oldText).split('\n')), keysNew = keyed(String(newText).split('\n'));
+  const keyOf = (side, i) => (side === mine ? (f.side === 'old' ? keysOld : keysNew) : (f.side === 'old' ? keysNew : keysOld))[i];
+  const sum = (idx, side) => idx.reduce((n, i) => n + w(side.c[i]), 0);
+  const hs = hunksOf(oldC.length, newC.length, touched);
+  const bump = (m, k, n) => m.set(k, (m.get(k) || 0) + n);
+  let ambiguous = false;
+  // 1. A line that disappears in one place and reappears identically (same text, same line above) in another is
+  //    a moved line, whatever the hunks around it look like.
+  const goneBy = new Map(), backBy = new Map();
+  for (const h of hs) {
+    for (const i of h[mine.k]) if (w(mine.c[i])) { const k = keyOf(mine, i); (goneBy.get(k) || goneBy.set(k, []).get(k)).push(i); }
+    for (const i of h[other.k]) if (w(other.c[i])) { const k = keyOf(other, i); (backBy.get(k) || backBy.set(k, []).get(k)).push(i); }
+  }
+  const movedMine = new Set(), movedOther = new Set();
+  for (const [k, gone] of goneBy) {
+    const back = backBy.get(k) || [], n = Math.min(gone.length, back.length);
+    if (n === 0) continue;
+    if (gone.length > n) ambiguous = true; // some of these identical lines stayed, some were lost: unknowable
+    gone.slice(0, n).forEach((i) => movedMine.add(i)); back.slice(0, n).forEach((i) => movedOther.add(i));
+  }
+  const live = (idx, moved, side) => idx.filter((i) => w(side.c[i]) && !moved.has(i));
+  const added = new Map(), cand = [];
+  for (const h of hs) {
+    const mi = live(h[mine.k], movedMine, mine), ot = live(h[other.k], movedOther, other);
+    const wm = sum(mi, mine), wo = sum(ot, other);
+    if (wm === 0) { for (const i of ot) bump(added, other.c[i].trim(), w(other.c[i])); continue; }
+    if (wo > 0) { // lines rewritten here: pair each removed line with the line that replaces it
+      let remR = mi.slice(), remA = ot.slice();
+      const pairBy = (id) => {
+        for (const r of remR.slice()) {
+          const q = remA.findIndex((x) => id(other, x) === id(mine, r) && w(other.c[x]) === w(mine.c[r]));
+          if (q >= 0) { remR = remR.filter((x) => x !== r); remA.splice(q, 1); }
+        }
+      };
+      pairBy((side, i) => String(keyOf(side, i)).split('\u0000')[1]); // same line above: the same assertion, edited
+      if (remA.length) {                                                  // same text: re-indented or wrapped
+        const whole = new Set(h[mine.k]);
+        // a hunk that also writes lines which were removed elsewhere is a moved block, not an edit in place
+        const movedHere = h[other.k].some((i) => /\w/.test(other.c[i]) && !w(other.c[i]) && hs.some((g) => g !== h && g[mine.k].some((k) => mine.c[k].trim() === other.c[i].trim())));
+        const anchorIdx = (i) => { for (let k = i - 1; k >= 0; k--) if (mine.c[k].trim() !== '' && !lineIndexes([mine.c[k]], PROBES).length) return k; return -1; };
+        // only when the line above the assertion is untouched: the edit happened in the same test, in the same place
+        remR = remR.filter((r) => { if (movedHere || whole.has(anchorIdx(r))) return true; const q = remA.findIndex((x) => other.c[x].trim() === mine.c[r].trim() && w(other.c[x]) === w(mine.c[r])); if (q < 0) return true; remA.splice(q, 1); return false; });
+      }
+      if (remA.length) ambiguous = true;                                  // written for something that cannot be matched
+      else cand.push(...remR);
+      continue;
+    }
+    cand.push(...mi);
+  }
+  // 2. What is left was lost, unless the same text was written in another test.
+  const left = [], restText = new Map();
+  for (const i of cand) bump(restText, mine.c[i].trim(), w(mine.c[i]));
+  for (const i of cand) {
+    const t = mine.c[i].trim(), o = added.get(t) || 0;
+    if (o === 0) left.push(i);
+    else if (o < restText.get(t)) ambiguous = true; // some of them were moved, which ones is unknown
+  }
+  const limit = Math.abs(f.delta || 1);
+  if (ambiguous || !left.length || sum(left, mine) !== limit) return noLine(NOTE_AMBIGUOUS);
+  return { index: left[0], lines: left, snippet: mine.c[left[0]].trim().slice(0, 90) };
 }
 
 // ------------------------------------------------------------------ Bash: rm / git rm / mv of test files

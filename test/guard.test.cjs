@@ -631,6 +631,118 @@ test('1.0.5 property: removing each of K identical assertions is cited exactly (
   }
   assert.ok(cases >= 100, 'cases=' + cases);
 });
+// ---- 1.0.6: an identical assertion that is re-indented, wrapped, moved or edited elsewhere is never the one cited
+const blk6 = (n, keep = true) => `test("t${n}", async () => {\n  const res = await get(${n});\n${keep ? ASSERT_JS + '\n' : ''}});\n`;
+const file6 = (bs) => bs.join('');
+const lostLines = (n, order) => { // 1-based lines of block n in the old file (blocks of 4 lines, in `order`)
+  const k = order.indexOf(n); return [4 * k + 1, 4 * k + 2, 4 * k + 3, 4 * k + 4];
+};
+const wrap6 = (b) => b.replace(ASSERT_JS, `  if (res) {\n  ${ASSERT_JS}\n  }`);
+const tab6 = (b) => b.replace(ASSERT_JS, '\texpect(res.status).toBe(200);');
+const mod6 = (b) => b.replace('toBe(200)', 'toBe(201)');
+const run6 = (name, oldBlocks, newText, expectLine) => {
+  const oldT = file6(oldBlocks);
+  const p = put(`p6/${name.replace(/\W+/g, '_')}.test.js`, oldT);
+  for (const [tool, input] of [['Write', { file_path: p, content: newText }], ['Edit', { file_path: p, old_string: oldT, new_string: newText }]]) {
+    const why = reasonOf(hook(tool, input));
+    assert.ok(/assertions removed/.test(why), `${name} ${tool}: ${why}`);
+    assert.deepStrictEqual(citedOf(why), [expectLine], `${name} ${tool}: ${why}`);
+  }
+};
+const T = [1, 2, 3].map((n) => blk6(n));
+test('1.0.6 case 1: t1 removed, t2 wrapped in an if: line 3', () => run6('c1', T, blk6(1, false) + wrap6(T[1]) + T[2], 3));
+test('1.0.6 case 2: t2 removed, t3 wrapped in an if: line 7', () => run6('c2', T, T[0] + blk6(2, false) + wrap6(T[2]), 7));
+test('1.0.6 case 3: t1 removed, t2 turned to a tab: line 3', () => run6('c3', T, blk6(1, false) + tab6(T[1]) + T[2], 3));
+test('1.0.6 case 4: LF file rewritten as CRLF, t1 removed: line 3', () => run6('c4', T, (blk6(1, false) + T[1] + T[2]).replace(/\n/g, '\r\n'), 3));
+test('1.0.6 case 6: t1 modified, t2 removed: line 7', () => run6('c6', T, mod6(T[0]) + blk6(2, false) + T[2], 7));
+test('1.0.6 case 7: t3 moved to the top, t1 removed: line 3', () => run6('c7', T, T[2] + blk6(1, false) + T[1], 3));
+test('1.0.6 case 8: t3 moved to the top, t2 removed: line 7', () => run6('c8', T, T[2] + T[0] + blk6(2, false), 7));
+test('1.0.6 case 9: t1 and t2 swapped, t2 removed: line 7', () => run6('c9', T, blk6(2, false) + T[0] + T[2], 7));
+test('1.0.6 case 5: a skip added at the top, an existing skip re-indented lower down: line 1', () => {
+  const pl = (ind = '') => `${ind}it("same", async () => {\n  const res = await get(1);\n});\n`;
+  const sk = (ind = '') => pl(ind).replace('it(', 'it.skip(');
+  const oldT = pl() + sk() + pl();                       // an existing skip at line 4
+  const nu = sk() + sk('  ') + pl();                     // a skip added at line 1, the existing one re-indented
+  const p = put('p6/c5.test.js', oldT);
+  for (const [tool, input] of [['Write', { file_path: p, content: nu }], ['Edit', { file_path: p, old_string: oldT, new_string: nu }]]) {
+    const why = reasonOf(hook(tool, input));
+    assert.ok(/skip|disabled|focus/i.test(why), why);
+    assert.deepStrictEqual(citedOf(why), [1], `${tool}: ${why}`);
+  }
+});
+test('1.0.6 re-indent / modify / move of another test does not move the cited line (the cases that were right stay right)', () => {
+  run6('r1', T, T[0] + tab6(T[1]).replace('\t', '    ') + blk6(3, false), 11);                 // t1 re-indented, t3 removed
+  run6('r2', T, mod6(T[0]) + blk6(2, false).replace('', '') + T[2], 7);                          // t1 modified, t2 removed
+  run6('r3', T, blk6(1, false) + mod6(T[1]) + T[2], 3);                                        // t1 removed, t2 modified
+  run6('r4', T, T[1] + T[2] + blk6(1, false), 3);                                              // t1 moved to the end and emptied
+  run6('r5', T, T[0] + blk6(2, false) + T[2].replace('t3', 't3b'), 7);                         // t3 renamed, t2 removed
+  run6('r6', T, T[1] + blk6(1, false) + T[2], 3);                                              // t1/t2 swapped, t1 removed
+});
+test('1.0.6 a large file re-indented as a whole is still aligned: whitespace alone never makes it "too different"', () => {
+  const bs = Array.from({ length: 600 }, (_, i) => blk6(i + 1));
+  const oldT = file6(bs);
+  const nu = file6(bs.map((b, i) => (i === 400 ? blk6(401, false) : b))).split('\n').map((l) => (l ? '    ' + l : l)).join('\n');
+  const p = put('p6/big.test.js', oldT);
+  for (const [tool, input] of [['Write', { file_path: p, content: nu }], ['Edit', { file_path: p, old_string: oldT, new_string: nu }]]) {
+    const why = reasonOf(hook(tool, input));
+    assert.ok(/assertions removed/.test(why), why);
+    assert.deepStrictEqual(citedOf(why), [4 * 400 + 3], `${tool}: ${why}`);
+  }
+});
+test('1.0.6 two identical lines that cannot be told apart are not guessed: no line, with a reason of its own', () => {
+  const oldT = T[0] + T[0] + T[1];                      // two tests with the same name and body
+  const nu = blk6(1, false) + T[1] + T[0];              // one lost its assertion and one moved: either could be the one
+  const p = put('p6/amb.test.js', oldT);
+  for (const [tool, input] of [['Write', { file_path: p, content: nu }], ['Edit', { file_path: p, old_string: oldT, new_string: nu }]]) {
+    const why = reasonOf(hook(tool, input));
+    assert.ok(/assertions removed/.test(why), why);
+    assert.strictEqual(citedOf(why), null, `${tool}: ${why}`);
+    assert.ok(/several identical or edited lines, cannot tell which one changed/.test(why) && !/too different to align/.test(why), why);
+  }
+});
+// Property by identity: every test has its own name, so the cited line must belong to the test whose assertion
+// was removed, whatever happened to the others. "Not shown" is allowed but must stay rare.
+test('1.0.6 property: removal of one assertion combined with a re-indent / wrap / edit / move / swap of another test never cites another test', () => {
+  let cases = 0, hidden = 0;
+  const disturb = {
+    wrap: (bs, i) => { bs[i] = wrap6(bs[i]); return bs; },
+    tab: (bs, i) => { bs[i] = tab6(bs[i]); return bs; },
+    modify: (bs, i) => { bs[i] = mod6(bs[i]); return bs; },
+    top: (bs, i) => { const [b] = bs.splice(i, 1); bs.unshift(b); return bs; },
+    end: (bs, i) => { const [b] = bs.splice(i, 1); bs.push(b); return bs; },
+    reindent: (bs, i) => { bs[i] = bs[i].replace(ASSERT_JS, '    expect(res.status).toBe(200);'); return bs; },
+  };
+  for (const K of [3, 4]) {
+    const names = Array.from({ length: K }, (_, n) => n + 1);
+    const oldBlocks = names.map((n) => blk6(n));
+    const oldT = file6(oldBlocks);
+    const p = put(`p6/prop_${K}.test.js`, oldT);
+    for (const j of names) for (const i of names) {
+      if (i === j) continue;
+      for (const [dn, d] of Object.entries(disturb)) {
+        const bs = names.map((n) => (n === j ? blk6(n, false) : blk6(n)));
+        const order = names.slice();
+        const idx = order.indexOf(i);
+        const moved = d(bs, idx);
+        if (dn === 'top') order.unshift(order.splice(idx, 1)[0]);
+        if (dn === 'end') order.push(order.splice(idx, 1)[0]);
+        const newT = file6(moved);
+        for (const [tool, input] of [['Write', { file_path: p, content: newT }], ['Edit', { file_path: p, old_string: oldT, new_string: newT }]]) {
+          const why = reasonOf(hook(tool, input));
+          assert.ok(/assertions removed/.test(why), `${tool} K=${K} j=${j} i=${i} ${dn}: ${why}`);
+          const got = citedOf(why);
+          cases++;
+          if (got === null) { hidden++; continue; }
+          const own = lostLines(j, names);
+          assert.ok(got.length === 1 && own.includes(got[0]), `${tool} K=${K} j=${j} i=${i} ${dn}: cited ${got}, the removed assertion is in lines ${own.join(',')}`);
+        }
+      }
+    }
+  }
+  assert.ok(cases >= 100, 'cases=' + cases);
+  console.log(`# property 1.0.6: ${cases} cases, ${hidden} with no line shown`);
+  assert.ok(hidden * 4 <= cases, `too many cases without a line: ${hidden}/${cases}`);
+});
 test('the hook never makes a network call or spawns a process', () => {
   const src = fs.readFileSync(SCRIPT, 'utf8');
   assert.ok(!/require\(['"](node:)?(http|https|net|dgram|dns|tls|child_process)['"]\)/.test(src));
