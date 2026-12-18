@@ -144,22 +144,6 @@ function analysePair(oldText, newText, kinds) {
   return found;
 }
 
-// 1-based line of the first line that matches the probe: in `newText` for additions, `oldText` for removals.
-// For additions, prefer a matching line that does not already exist in the old text.
-function locate(f, oldText, newText) {
-  const text = f.side === 'old' ? oldText : newText;
-  const lines = codeLines(text);
-  const idx = lineIndexes(lines, f.probe);
-  if (!idx.length) return { index: 0, snippet: '' };
-  let pick = idx[0];
-  if (f.side === 'new') {
-    const oldSet = new Set(codeLines(oldText).map((l) => l.trim()));
-    const fresh = idx.find((i) => !oldSet.has(lines[i].trim()));
-    if (fresh !== undefined) pick = fresh;
-  }
-  return { index: pick, snippet: lines[pick].trim().slice(0, 90) };
-}
-
 // ------------------------------------------------------------------ tool analysis
 // Returns the file text, or null (missing, not a file, or larger than 8 MB).
 // `tooBig.value` tells the caller the null was due to the 8 MB cap.
@@ -187,6 +171,12 @@ function display(file, cwd) {
   return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : file;
 }
 
+// A finding with the lines it cites, or with no line and the reason when the two texts could not be aligned.
+function located(file, f, loc) {
+  if (loc.unaligned) return { file, line: null, note: 'line not shown: file too different to align', rule: f.rule, snippet: '' };
+  return { file, line: loc.index + 1, lines: loc.lines.map((i) => i + 1), rule: f.rule, snippet: loc.snippet };
+}
+
 function analyseFileChange(toolName, input, cwd) {
   const raw = input.file_path;
   if (typeof raw !== 'string' || !raw) return [];
@@ -208,10 +198,7 @@ function analyseFileChange(toolName, input, cwd) {
     if (disk.length > MAX_ANALYSE || content.length > MAX_ANALYSE) { notices.push(`${display(file, cwd)}: not analysed: file larger than 2 MB`); return []; }
     const pair = analysePair(disk, content, kinds);
     const touched = pair.length ? diffTouched(disk.split('\n'), content.split('\n')) : null;
-    for (const f of pair) {
-      const loc = cite(f, disk, content, touched);
-      findings.push({ file: shown, line: loc.index + 1, lines: loc.lines.map((i) => i + 1), rule: f.rule, snippet: loc.snippet });
-    }
+    for (const f of pair) findings.push(located(shown, f, cite(f, disk, content, touched)));
     return findings;
   }
 
@@ -226,10 +213,9 @@ function analyseFileChange(toolName, input, cwd) {
   if (disk !== null && disk.length <= MAX_ANALYSE) {
     const applied = applyEdits(disk, pairs);
     if (applied !== null && applied.text.length <= MAX_ANALYSE) {
-      for (const f of analysePair(disk, applied.text, kinds)) {
-        const loc = cite(f, disk, applied.text, applied.touched);
-        findings.push({ file: shown, line: loc.index + 1, lines: loc.lines.map((i) => i + 1), rule: f.rule, snippet: loc.snippet });
-      }
+      const pair = analysePair(disk, applied.text, kinds);
+      const touched = pair.length ? diffTouched(disk.split('\n'), applied.text.split('\n')) : null;
+      for (const f of pair) findings.push(located(shown, f, cite(f, disk, applied.text, touched)));
       return findings;
     }
     // A result above 2 MB falls through to the replaced-text comparison below: it still decides.
@@ -259,7 +245,8 @@ function analyseFileChange(toolName, input, cwd) {
           : `${rule} (per occurrence; occurrences not counted)`;
       }
       const out = { file: shown, rule, snippet: loc.snippet };
-      if (bigFile) { out.line = null; out.note = 'line not shown: file over 8 MB not read'; }
+      if (loc.unaligned) { out.line = null; out.note = 'line not shown: file too different to align'; }
+      else if (bigFile) { out.line = null; out.note = 'line not shown: file over 8 MB not read'; }
       else {
         const pos = disk !== null ? disk.indexOf(at.old_string) : -1;
         if (pos >= 0) out.line = lineOf(disk, pos) + loc.index;
@@ -271,67 +258,76 @@ function analyseFileChange(toolName, input, cwd) {
   return findings;
 }
 
-// Applies Edit / MultiEdit replacements to `text`, in order, and tracks which lines they touched.
-// Returns { text, touched: { rem, add } } or null if an old_string is not found.
-// rem = indexes of ORIGINAL lines that an edit replaced; add = indexes of lines of the RESULT that an edit wrote.
+// Applies Edit / MultiEdit replacements to `text`, in order, replace_all honoured.
+// Returns { text } or null if an old_string is empty or not found. Which lines changed is decided afterwards by
+// aligning the file before with the file after (diffTouched), not by what the edits claim to cover.
 function applyEdits(text, pairs) {
-  let recs = text.split('\n').map((l, i) => ({ s: l, orig: i }));
-  const rem = new Set();
+  let cur = text;
   for (const e of pairs) {
     if (e.old_string === '') return null;
-    const cur = recs.map((r) => r.s).join('\n');
-    const starts = [0];
-    for (let i = cur.indexOf('\n'); i !== -1; i = cur.indexOf('\n', i + 1)) starts.push(i + 1);
-    const lineAt = (off) => { let lo = 0, hi = starts.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (starts[m] <= off) lo = m; else hi = m - 1; } return lo; };
-    const offs = [];
-    for (let at = cur.indexOf(e.old_string); at !== -1; at = e.replace_all ? cur.indexOf(e.old_string, at + e.old_string.length) : -1) offs.push(at);
-    if (!offs.length) return null;
-    for (const p of offs.reverse()) { // last first, so earlier offsets stay valid
-      const end = p + e.old_string.length;
-      const l1 = lineAt(p), l2 = lineAt(end);
-      const seg = recs[l1].s.slice(0, p - starts[l1]) + e.new_string + recs[l2].s.slice(end - starts[l2]);
-      for (let i = l1; i <= l2; i++) if (recs[i].orig !== null) rem.add(recs[i].orig);
-      recs.splice(l1, l2 - l1 + 1, ...seg.split('\n').map((s2) => ({ s: s2, orig: null })));
-    }
+    const at = cur.indexOf(e.old_string);
+    if (at === -1) return null;
+    cur = e.replace_all ? cur.split(e.old_string).join(e.new_string) : cur.slice(0, at) + e.new_string + cur.slice(at + e.old_string.length);
   }
-  const add = new Set();
-  recs.forEach((r, i) => { if (r.orig === null) add.add(i); });
-  return { text: recs.map((r) => r.s).join('\n'), touched: { rem, add } };
+  return { text: cur };
 }
 
-// Aligns two line arrays (common prefix and suffix, then a longest-common-subsequence on the middle) and returns
-// the indexes of the lines that are not shared: rem in `a`, add in `b`. Very large middles are all marked touched.
+// Aligns two line arrays with a shortest edit script (Myers) and returns the indexes of the lines that are not
+// shared: rem in `a`, add in `b`. Cost grows with the number of differing lines, not with the file size, so two
+// edits at opposite ends of a large file are aligned exactly. Returns null when the two arrays are too different
+// to align within the budget: the caller then shows no line instead of guessing one.
+const MAX_EDITS = 1500, MAX_WORK = 3e7;
 function diffTouched(a, b) {
   let lo = 0;
   while (lo < a.length && lo < b.length && a[lo] === b[lo]) lo++;
   let ea = a.length, eb = b.length;
   while (ea > lo && eb > lo && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
   const rem = new Set(), add = new Set();
-  const ma = ea - lo, mb = eb - lo;
-  if (ma * mb > 4e6) {
+  const n = ea - lo, m = eb - lo;
+  if (n === 0 || m === 0) {
     for (let i = lo; i < ea; i++) rem.add(i);
     for (let j = lo; j < eb; j++) add.add(j);
     return { rem, add };
   }
-  const w = mb + 1, t = new Uint32Array((ma + 1) * w);
-  for (let i = ma - 1; i >= 0; i--) for (let j = mb - 1; j >= 0; j--) {
-    t[i * w + j] = a[lo + i] === b[lo + j] ? t[(i + 1) * w + j + 1] + 1 : Math.max(t[(i + 1) * w + j], t[i * w + j + 1]);
+  const ids = new Map();
+  const id = (l) => { let v = ids.get(l); if (v === undefined) { v = ids.size; ids.set(l, v); } return v; };
+  const A = new Int32Array(n), B = new Int32Array(m);
+  for (let i = 0; i < n; i++) A[i] = id(a[lo + i]);
+  for (let j = 0; j < m; j++) B[j] = id(b[lo + j]);
+  const max = Math.min(n + m, MAX_EDITS), off = max + 1;
+  const v = new Int32Array(2 * max + 3), trace = [];
+  let work = 0, found = -1;
+  for (let d = 0; d <= max && found < 0; d++) {
+    trace.push(v.slice(off - d - 1, off + d + 2)); // state before round d; index k lives at [k + d + 1]
+    for (let k = -d; k <= d; k += 2) {
+      let x = (k === -d || (k !== d && v[off + k - 1] < v[off + k + 1])) ? v[off + k + 1] : v[off + k - 1] + 1;
+      let y = x - k;
+      while (x < n && y < m && A[x] === B[y]) { x++; y++; work++; }
+      v[off + k] = x;
+      if (x >= n && y >= m) { found = d; break; }
+    }
+    work += d;
+    if (work > MAX_WORK) return null;
   }
-  let i = 0, j = 0;
-  while (i < ma && j < mb) {
-    if (a[lo + i] === b[lo + j]) { i++; j++; }
-    else if (t[(i + 1) * w + j] >= t[i * w + j + 1]) { rem.add(lo + i); i++; }
-    else { add.add(lo + j); j++; }
+  if (found < 0) return null;
+  let x = n, y = m;
+  for (let d = found; d >= 0; d--) {
+    const t = trace[d], k = x - y;
+    const at = (kk) => t[kk + d + 1];
+    const pk = (k === -d || (k !== d && at(k - 1) < at(k + 1))) ? k + 1 : k - 1;
+    const px = at(pk), py = px - pk;
+    while (x > px && y > py) { x--; y--; }
+    if (d > 0) { if (x === px) add.add(lo + py); else rem.add(lo + px); }
+    x = px; y = py;
   }
-  for (; i < ma; i++) rem.add(lo + i);
-  for (; j < mb; j++) add.add(lo + j);
   return { rem, add };
 }
 
 // The lines to cite for a finding: among the lines the change touched (removed ones for removals, written ones
 // for additions) the ones that match the rule, minus those the change put back unchanged on the other side.
-// At most as many as the net change. `touched` comes from applyEdits or diffTouched, so the position decides, not the text.
+// At most as many as the net change. `touched` comes from diffTouched, so the position decides, not the text; with none, no line is cited.
 function cite(f, oldText, newText, touched) {
+  if (!touched) return { index: -1, lines: [], snippet: '', unaligned: true };
   const oldC = codeLines(oldText), newC = codeLines(newText);
   const hit = (l) => lineIndexes([l], f.probe).length > 0;
   const mine = f.side === 'old' ? { c: oldC, set: touched.rem } : { c: newC, set: touched.add };
@@ -347,7 +343,7 @@ function cite(f, oldText, newText, touched) {
   }
   const limit = Math.max(1, Math.abs(f.delta || 1));
   const lines = kept.slice(0, limit);
-  if (!lines.length) { const first = locate(f, oldText, newText); return { index: first.index, lines: [first.index], snippet: first.snippet }; }
+  if (!lines.length) return { index: -1, lines: [], snippet: '', unaligned: true }; // never a line guessed from text
   return { index: lines[0], lines, snippet: mine.c[lines[0]].trim().slice(0, 90) };
 }
 

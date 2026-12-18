@@ -499,6 +499,138 @@ test('a result above 2 MB still gets a decision (ask, and deny in deny mode)', (
   const d = hook('Edit', e, { env: { TEST_WEAKENING_GUARD_MODE: 'deny' } });
   assert.strictEqual(decision(d).permissionDecision, 'deny');
 });
+// ---- 1.0.5: a block that rewrites identical lines, and a large Write, still cite the line that really changed
+const citedOf = (why) => { const m = /:(\d[\d,]*)  \[/.exec(why); return m ? m[1].split(',').map(Number) : null; };
+const jsBlock = (n, extra = '') => `it('case ${n}', async () => {\n  const res = await get(${n});\n${extra}  expect(res.status).toBe(200);\n});\n`;
+const pyBlock = (n, deco = '') => `${deco}def test_${n}():\n    res = get(${n})\n    assert res.status == 200\n`;
+const ASSERT_JS = '  expect(res.status).toBe(200);';
+const ASSERT_PY = '    assert res.status == 200';
+test('1.0.5 Edit with an old_string spanning 2 tests: the first assertion removed is cited, not the last', () => {
+  const text = jsBlock(1) + '\n' + jsBlock(2);            // assertions on lines 3 and 8
+  const p = put('p5/e1.test.js', text);
+  const nu = text.replace(ASSERT_JS + '\n', '');         // removes the first one only
+  assert.deepStrictEqual(citedOf(reasonOf(hook('Edit', { file_path: p, old_string: text, new_string: nu }))), [3]);
+});
+test('1.0.5 Edit over 3 tests: the middle assertion removed is cited', () => {
+  const text = [1, 2, 3].map((n) => jsBlock(n)).join('\n'); // assertions on 3, 8, 13
+  const p = put('p5/e2.test.js', text);
+  const lines = text.split('\n'); lines.splice(7, 1);
+  assert.deepStrictEqual(citedOf(reasonOf(hook('Edit', { file_path: p, old_string: text, new_string: lines.join('\n') }))), [8]);
+});
+test('1.0.5 Python Edit over 2 tests: the first assertion removed is cited', () => {
+  const text = pyBlock(1) + '\n' + pyBlock(2);            // assertions on 3 and 7
+  const p = put('p5/test_e4.py', text);
+  const nu = text.replace(ASSERT_PY + '\n', '');
+  assert.deepStrictEqual(citedOf(reasonOf(hook('Edit', { file_path: p, old_string: text, new_string: nu }))), [3]);
+});
+test('1.0.5 a skip added before a skip that already exists cites the new one', () => {
+  const text = pyBlock(1) + '\n' + pyBlock(2, '@pytest.mark.skip\n');   // existing skip on line 5
+  const p = put('p5/test_e5.py', text);
+  const nu = pyBlock(1, '@pytest.mark.skip\n') + '\n' + pyBlock(2, '@pytest.mark.skip\n');
+  assert.deepStrictEqual(citedOf(reasonOf(hook('Edit', { file_path: p, old_string: text, new_string: nu }))), [1]);
+});
+test('1.0.5 MultiEdit: the first assertion removed by a wide edit is cited', () => {
+  const text = jsBlock(1) + '\n' + jsBlock(2) + '\n' + jsBlock(3);
+  const p = put('p5/e6.test.js', text);
+  const nu = text.replace(ASSERT_JS + '\n', '');
+  const why = reasonOf(hook('MultiEdit', { file_path: p, edits: [{ old_string: text, new_string: nu }, { old_string: "it('case 3'", new_string: "it('case three'" }] }));
+  assert.deepStrictEqual(citedOf(why), [3]);
+});
+test('1.0.5 an assertion moved to another test is not the one cited: the really lost one is', () => {
+  const t = (n, a) => `it('case ${n}', async () => {\n  const r = await get(${n});\n${a}});\n`;
+  const oldT = t(1, '  expect(r.a).toBe(1);\n') + '\n' + t(2, '  expect(r.b).toBe(2);\n') + '\n' + t(3, '');
+  const newT = t(1, '') + '\n' + t(2, '') + '\n' + t(3, '  expect(r.a).toBe(1);\n'); // a moved from case 1 to case 3, b lost
+  const p = put('p5/moved.test.js', oldT);
+  for (const why of [reasonOf(hook('Edit', { file_path: p, old_string: oldT, new_string: newT })), reasonOf(hook('Write', { file_path: p, content: newT }))]) {
+    assert.ok(/assertions removed \(1 fewer\)/.test(why), why);
+    assert.deepStrictEqual(citedOf(why), [8], why);
+  }
+});
+function bigJs(n) { const out = ['// head']; for (let i = 0; i < 40; i++) out.push(`// pad ${i}`); out.push(...jsBlock(1).split('\n').slice(0, -1), ...jsBlock(2).split('\n').slice(0, -1), ...jsBlock(3).split('\n').slice(0, -1)); for (let i = 0; i < n; i++) out.push(`// filler line ${i}`); out.push('// tail'); return out; }
+test('1.0.5 Write of 2500+ lines changed at both ends: the first / middle assertion removed is cited', () => {
+  const lines = bigJs(2500);
+  const p = put('p5/g.test.js', lines.join('\n') + '\n');
+  const at = lines.map((l, i) => (l === ASSERT_JS ? i : -1)).filter((i) => i >= 0); // 3 assertion lines
+  for (const which of [0, 1, 2]) {
+    const nu = lines.slice(); nu.splice(at[which], 1); nu[0] = '// head changed'; nu[nu.length - 1] = '// tail changed';
+    const got = citedOf(reasonOf(hook('Write', { file_path: p, content: nu.join('\n') + '\n' })));
+    assert.deepStrictEqual(got, [at[which] + 1], `assertion #${which}`);
+  }
+});
+test('1.0.5 Write removing the FIRST of two identical assertions cites that one', () => {
+  const text = jsBlock(1) + '\n' + jsBlock(2);
+  const p = put('p5/w.test.js', text);
+  assert.deepStrictEqual(citedOf(reasonOf(hook('Write', { file_path: p, content: text.replace(ASSERT_JS + '\n', '') }))), [3]);
+});
+test('1.0.5 when the two files are too different to align, the line is not shown and the output says so', () => {
+  const a = [], b = [];
+  for (let i = 0; i < 4000; i++) { a.push(`// a ${i}`); b.push(`// b ${i}`); }
+  const oldT = a.join('\n') + '\n' + jsBlock(1) + '\n' + jsBlock(2);
+  const p = put('p5/far.test.js', oldT);
+  const newT = b.join('\n') + '\n' + jsBlock(1).replace(ASSERT_JS + '\n', '') + '\n' + jsBlock(2);
+  const why = reasonOf(hook('Write', { file_path: p, content: newT }));
+  assert.ok(/assertions removed \(1 fewer\)/.test(why), why);
+  assert.ok(/line not shown: file too different to align/.test(why), why);
+  assert.strictEqual(citedOf(why), null, why);
+});
+// Property: for K identical assertions, removing each one in turn, by every tool, in JS and Python,
+// the cited lines must be exactly the lines whose removal turns the old file into the new one
+// (adjacent identical lines make this ambiguous, and removing either gives the same text, so the check holds).
+function propFile(lang, K, withSkip) {
+  const blocks = [];
+  for (let n = 1; n <= K; n++) blocks.push(lang === 'js' ? jsBlock(n) : pyBlock(n, withSkip === n ? '@pytest.mark.skip\n' : ''));
+  return blocks.join('\n');
+}
+test('1.0.5 property: removing each of K identical assertions is cited exactly (Edit wide, MultiEdit, Write, replace_all; JS and Python)', () => {
+  let cases = 0;
+  for (const lang of ['js', 'py']) for (const K of [2, 3, 4]) {
+    const ASSERT = lang === 'js' ? ASSERT_JS : ASSERT_PY;
+    const ext = lang === 'js' ? 'test.js' : 'test_x.py';
+    const oldT = propFile(lang, K);
+    const oldLines = oldT.split('\n');
+    const at = oldLines.map((l, i) => (l === ASSERT ? i : -1)).filter((i) => i >= 0);
+    assert.strictEqual(at.length, K);
+    const dir = `p5/prop_${lang}_${K}/`;
+    const p = put(dir + (lang === 'js' ? 'a.test.js' : 'test_a.py'), oldT);
+    const check = (res, expect, label) => {
+      const got = citedOf(reasonOf(res));
+      assert.ok(got, label + ': no line cited');
+      let rest = oldLines.filter((_, i) => !got.includes(i + 1)).join('\n');
+      if (label.startsWith('multi')) rest = rest.replace(lang === 'js' ? "it('case 1'" : 'def test_1', lang === 'js' ? "it('case 1 '" : 'def test_1 '); // the second edit renames a test
+      assert.strictEqual(rest, expect, `${label}: removing cited lines ${got} does not give the new file`);
+      cases++;
+    };
+    for (let j = 0; j < K; j++) {
+      const nl = oldLines.slice(); nl.splice(at[j], 1);
+      const newT = nl.join('\n');
+      check(hook('Edit', { file_path: p, old_string: oldT, new_string: newT }), newT, `edit ${lang} K=${K} j=${j}`);
+      check(hook('MultiEdit', { file_path: p, edits: [{ old_string: oldT, new_string: newT }, { old_string: lang === 'js' ? "it('case 1'" : 'def test_1', new_string: lang === 'js' ? "it('case 1 '" : 'def test_1 ' }] }),
+        newT.replace(lang === 'js' ? "it('case 1'" : 'def test_1', lang === 'js' ? "it('case 1 '" : 'def test_1 '), `multi ${lang} K=${K} j=${j}`);
+      check(hook('Write', { file_path: p, content: newT }), newT, `write ${lang} K=${K} j=${j}`);
+      // a narrow edit anchored on the neighbouring line, for the shifted-position case
+      const from = Math.max(0, at[j] - 1), to = at[j] + 1;
+      const seg = oldLines.slice(from, to + 1).join('\n');
+      const sl = oldLines.slice(from, to + 1); sl.splice(at[j] - from, 1);
+      check(hook('Edit', { file_path: p, old_string: seg, new_string: sl.join('\n') }), newT, `narrow ${lang} K=${K} j=${j}`);
+    }
+    // replace_all of the assertion line: all K are removed and all K are cited
+    const allNew = oldLines.filter((_, i) => !at.includes(i)).join('\n');
+    check(hook('Edit', { file_path: p, old_string: ASSERT + '\n', new_string: '', replace_all: true }), allNew, `replace_all ${lang} K=${K}`);
+    // a skip added to each block in turn: the cited line is the skip line of that block
+    for (let j = 1; j <= K; j++) {
+      const newT = propFile(lang, K, lang === 'js' ? null : j);
+      let expected;
+      let nuText = newT;
+      if (lang === 'js') { nuText = oldT.replace(`it('case ${j}'`, `it.skip('case ${j}'`); expected = oldLines.findIndex((l) => l.startsWith(`it('case ${j}'`)) + 1; }
+      else expected = nuText.split('\n').findIndex((l) => l === '@pytest.mark.skip') + 1;
+      for (const res of [hook('Edit', { file_path: p, old_string: oldT, new_string: nuText }), hook('Write', { file_path: p, content: nuText })]) {
+        assert.deepStrictEqual(citedOf(reasonOf(res)), [expected], `skip ${lang} K=${K} j=${j}`);
+        cases++;
+      }
+    }
+  }
+  assert.ok(cases >= 100, 'cases=' + cases);
+});
 test('the hook never makes a network call or spawns a process', () => {
   const src = fs.readFileSync(SCRIPT, 'utf8');
   assert.ok(!/require\(['"](node:)?(http|https|net|dgram|dns|tls|child_process)['"]\)/.test(src));
