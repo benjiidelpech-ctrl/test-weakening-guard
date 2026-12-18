@@ -64,7 +64,9 @@ Everything below is what `scripts/test-weakening-guard.cjs` does. It is the only
 
 **Reads**
 - The JSON that Claude Code passes on stdin: tool name, working directory, and the tool input (file path, old and new text, or the Bash command).
-- For `Write` and `Edit`, the file about to be changed, from disk, only if its path looks like a test file or a CI/test config file (it needs the current content to compare). Files larger than 8 MB are not read, and changes larger than 2 MB (old and new text) are not analysed. In both cases the hook stays silent about permissions (it never blocks) and prints a one-line notice, `not analysed: file larger than 2 MB` (or 8 MB), as a `systemMessage` to the user.
+- For `Write`, `Edit` and `MultiEdit`, the file about to be changed, from disk, only if its path looks like a test file or a CI/test config file. Two caps, both there to keep the hook fast and its memory bounded:
+  - `Write` compares the old file with the new content, so it needs the whole file. Above 8 MB the file is not read and nothing is compared; above 2 MB (old or new text) the comparison is skipped. In both cases the hook makes no permission decision (it never blocks) and shows a one-line `systemMessage`: `not analysed: file larger than 8 MB` (or 2 MB). Note that an empty `Write` over a non-empty test file is still caught up to 8 MB.
+  - `Edit` and `MultiEdit` are judged on the replaced text alone (`old_string` against `new_string`), so a large file does not stop them: a skip, a lowered assertion count and the like still give `ask`, or `deny` in deny mode, even on a file above 8 MB. Above 8 MB the file is not read, so the reported line is omitted (the finding names the file only). Only when the replaced text itself is above 2 MB is the change not analysed, with the same `not analysed: file larger than 2 MB` notice and no decision.
 - The environment variable `TEST_WEAKENING_GUARD_MODE`.
 
 **Runs**

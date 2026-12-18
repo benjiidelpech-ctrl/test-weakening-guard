@@ -161,11 +161,19 @@ function locate(f, oldText, newText) {
 }
 
 // ------------------------------------------------------------------ tool analysis
-function readDisk(file) {
+// Returns the file text, or null (missing, not a file, or larger than 8 MB).
+// `tooBig.value` tells the caller the null was due to the 8 MB cap.
+const tooBig = { value: false };
+function readDisk(file, announce) {
+  tooBig.value = false;
   try {
     const st = fs.statSync(file);
     if (!st.isFile()) return null;
-    if (st.size > MAX_READ) { notices.push(`${display(file, process.cwd())}: not analysed: file larger than 8 MB`); return null; }
+    if (st.size > MAX_READ) {
+      tooBig.value = true;
+      if (announce) notices.push(`${display(file, process.cwd())}: not analysed: file larger than 8 MB`);
+      return null;
+    }
     return fs.readFileSync(file, 'utf8');
   } catch { return null; }
 }
@@ -186,7 +194,8 @@ function analyseFileChange(toolName, input, cwd) {
   const kinds = { test: isTestFile(file), config: isConfigFile(file) };
   if (!kinds.test && !kinds.config) return [];
   const shown = display(file, cwd);
-  const disk = readDisk(file);
+  const disk = readDisk(file, toolName === 'Write');
+  const bigFile = tooBig.value;
   const findings = [];
 
   if (toolName === 'Write') {
@@ -218,9 +227,11 @@ function analyseFileChange(toolName, input, cwd) {
       const sub = analysePair(e.old_string, e.new_string, kinds).find((x) => x.rule.split(' (')[0] === f.rule.split(' (')[0]);
       if (sub) { at = e; loc = locate(sub, e.old_string, e.new_string); break; }
     }
+    // The change itself is analysed; the file is only read to quote a line number.
+    // Above 8 MB it is not read, so no line number is quoted.
     let base = 1;
     if (disk !== null) { const pos = disk.indexOf(at.old_string); if (pos >= 0) base = lineOf(disk, pos); }
-    findings.push({ file: shown, line: base + loc.index, rule: f.rule, snippet: loc.snippet });
+    findings.push({ file: shown, line: bigFile ? null : base + loc.index, rule: f.rule, snippet: loc.snippet });
   }
   return findings;
 }

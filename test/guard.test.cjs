@@ -339,6 +339,36 @@ test('a file under 2 MB still gets no notice', () => {
   const p = put('big2/d.test.js', 'expect(1).toBe(1);\n'.repeat(1000));
   silent(edit(p, 'expect(1).toBe(1);\n', 'expect(1).toBe(1);\nexpect(2).toBe(2);\n'));
 });
+function bigTestFile(rel) { // > 8 MB, first lines carry the assertions we touch
+  const head = "it('a', () => {\n  expect(1).toBe(1);\n  expect(2).toBe(2);\n});\n";
+  return put(rel, head + "// filler line to pass the 8 MB read cap\n".repeat(240000));
+}
+test('Edit and MultiEdit on a file over 8 MB: clean change gives no false notice', () => {
+  const p = bigTestFile('big8/a.test.js');
+  const add = { file_path: p, old_string: "  expect(2).toBe(2);\n", new_string: "  expect(2).toBe(2);\n  expect(3).toBe(3);\n" };
+  const r = hook('Edit', add);
+  assert.strictEqual(r.status, 0); assert.strictEqual(r.stdout, ''); assert.strictEqual(r.stderr, '');
+  const m = hook('MultiEdit', { file_path: p, edits: [{ old_string: add.old_string, new_string: add.new_string }] });
+  assert.strictEqual(m.stdout, ''); assert.strictEqual(m.stderr, '');
+});
+test('Edit and MultiEdit on a file over 8 MB still decide, and do not quote a line number they cannot know', () => {
+  const p = bigTestFile('big8/b.test.js');
+  const drop = { old_string: "  expect(2).toBe(2);\n", new_string: '' };
+  const d = decision(hook('Edit', { file_path: p, ...drop }, { env: { TEST_WEAKENING_GUARD_MODE: 'deny' } }));
+  assert.ok(d && d.permissionDecision === 'deny', JSON.stringify(d));
+  assert.ok(/assertions removed/.test(d.permissionDecisionReason));
+  assert.ok(!/b\.test\.js:\d/.test(d.permissionDecisionReason), d.permissionDecisionReason);
+  const m = decision(hook('MultiEdit', { file_path: p, edits: [drop] }, { env: { TEST_WEAKENING_GUARD_MODE: 'deny' } }));
+  assert.ok(m && m.permissionDecision === 'deny');
+  assert.ok(!/b\.test\.js:\d/.test(m.permissionDecisionReason));
+  const a = decision(hook('Edit', { file_path: p, old_string: "it('a'", new_string: "it.skip('a'" }));
+  assert.ok(a && a.permissionDecision === 'ask');
+});
+test('a Write over a file larger than 8 MB says it did not analyse it', () => {
+  const p = bigTestFile('big8/c.test.js');
+  const m = notice(hook('Write', { file_path: p, content: "it.skip('a', () => {});\n" }));
+  assert.ok(/not analysed: file larger than 8 MB/.test(m), m);
+});
 test('the hook never makes a network call or spawns a process', () => {
   const src = fs.readFileSync(SCRIPT, 'utf8');
   assert.ok(!/require\(['"](node:)?(http|https|net|dgram|dns|tls|child_process)['"]\)/.test(src));
