@@ -689,6 +689,18 @@ test('1.0.6 a large file re-indented as a whole is still aligned: whitespace alo
     assert.deepStrictEqual(citedOf(why), [4 * 400 + 3], `${tool}: ${why}`);
   }
 });
+test('1.0.7 one assertion removed and the next one edited in the same change: no line is guessed', () => {
+  const mk = (a, b) => `it("x", async () => {\n  const res = await call();\n${a}${b}});\n`;
+  const oldT = mk('  expect(res.ok).toBe(true);\n', '  expect(res.body.id).toBeDefined();\n');
+  const nu = mk('', '  expect(res.body.id).toBe(7);\n');
+  const p = put('p6/rem_edit.test.js', oldT);
+  for (const [tool, input] of [['Write', { file_path: p, content: nu }], ['Edit', { file_path: p, old_string: oldT, new_string: nu }]]) {
+    const why = reasonOf(hook(tool, input));
+    assert.ok(/assertions removed \(1 fewer\)/.test(why), why);
+    assert.strictEqual(citedOf(why), null, `${tool}: ${why}`);
+    assert.ok(/several identical or edited lines/.test(why), why);
+  }
+});
 test('1.0.6 two identical lines that cannot be told apart are not guessed: no line, with a reason of its own', () => {
   const oldT = T[0] + T[0] + T[1];                      // two tests with the same name and body
   const nu = blk6(1, false) + T[1] + T[0];              // one lost its assertion and one moved: either could be the one

@@ -363,10 +363,12 @@ function hunksOf(na, nb, t) {
   return hs;
 }
 
-// The lines to cite for a finding, decided by position (the alignment in `touched`), never by text alone.
-// Counted rules (assertions, skips, tautologies): a cited line is never one whose assertion still exists after the
-// change, whether it was moved, edited in place or re-indented. A hunk that rewrites such lines (some written for
-// some removed) or an identical line that may or may not be the moved one cannot be told apart, so nothing is cited.
+// The lines to cite for a finding: the best match found by comparing the two texts (the alignment in `touched`),
+// not a proof. Counted rules (assertions, skips, tautologies) try not to cite an assertion that still exists after
+// the change (moved, edited in place or re-indented). When a hunk removes more assertions than it rewrites and the
+// text cannot pair them, or identical lines cannot be told apart, nothing is cited. Known limits: a test block moved
+// among tests with identical bodies can point at its twin, and an edited setup line often leaves no line to show.
+// The decision and the count do not depend on this line.
 function cite(f, oldText, newText, touched) {
   if (!touched) return noLine(NOTE_FAR);
   const oldC = codeLines(oldText), newC = codeLines(newText);
@@ -422,6 +424,11 @@ function cite(f, oldText, newText, touched) {
           if (q >= 0) { remR = remR.filter((x) => x !== r); remA.splice(q, 1); }
         }
       };
+      // more lines removed than rewritten and the text cannot pair them: which one was edited is unknowable
+      const txt = (side, i) => side.c[i].trim();
+      const unT = remR.filter((r) => !remA.some((x) => txt(other, x) === txt(mine, r)));
+      const unA = remA.filter((x) => !remR.some((r) => txt(other, x) === txt(mine, r)));
+      if (unT.length > 0 && unA.length > 0 && sum(remR, mine) > sum(remA, other)) { ambiguous = true; continue; }
       pairBy((side, i) => String(keyOf(side, i)).split('\u0000')[1]); // same line above: the same assertion, edited
       if (remA.length) {                                                  // same text: re-indented or wrapped
         const whole = new Set(h[mine.k]);
