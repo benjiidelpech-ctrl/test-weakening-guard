@@ -416,6 +416,89 @@ test('over 8 MB without replace_all keeps the plain count and still says the lin
   assert.ok(/\(1 fewer\)/.test(why), why);
   assert.ok(/line not shown: file over 8 MB not read/.test(why), why);
 });
+// ---- 1.0.4: lines are located by position, never by text
+const JS_DUP = [
+  "it('get', async () => {",            // 1
+  "  const res = await get();",         // 2
+  "  expect(res.status).toBe(200);",    // 3
+  "});",                                // 4
+  "",                                   // 5
+  "it('post', async () => {",           // 6
+  "  const res = await post();",        // 7
+  "  expect(res.status).toBe(200);",    // 8
+  "});",                                // 9
+  "",                                   // 10
+  "it('put', async () => {",            // 11
+  "  const res = await put();",         // 12
+  "  expect(res.status).toBe(200);",    // 13
+  "});",                                // 14
+].join('\n') + '\n';
+const linesCited = (why) => { const m = /\.(?:js|py):([\d,]+)/.exec(why); return m ? m[1] : null; };
+test('Edit removing the LAST of three identical assertions cites that line, not the first', () => {
+  const p = put('pos/api.test.js', JS_DUP);
+  const why = reasonOf(hook('Edit', { file_path: p, old_string: "put();\n  expect(res.status).toBe(200);\n", new_string: "put();\n" }));
+  assert.strictEqual(linesCited(why), '13', why);
+});
+const PY_DUP = [
+  'def test_a():',                          // 1
+  '    resp = call("a")',                   // 2
+  '    assert resp.status_code == 200',     // 3
+  '',                                       // 4
+  'def test_b():',                          // 5
+  '    resp = call("b")',                   // 6
+  '    assert resp.status_code == 200',     // 7
+  '',                                       // 8
+  'def test_c():',                          // 9
+  '    resp = call("c")',                   // 10
+  '    assert resp.status_code == 200',     // 11
+].join('\n') + '\n';
+test('Edit removing an assertion cites the changed line in a Python file', () => {
+  const p = put('pos/test_dup.py', PY_DUP);
+  const why = reasonOf(hook('Edit', { file_path: p, old_string: '    resp = call("c")\n    assert resp.status_code == 200\n', new_string: '    resp = call("c")\n' }));
+  assert.strictEqual(linesCited(why), '11', why);
+});
+test('Edit adding a skip to the third test cites the new skip, not an identical earlier one', () => {
+  const src = ['@pytest.mark.skip', 'def test_a():', '    assert 1 == 1', '', 'def test_b():', '    assert 2 == 2', '', 'def test_c():', '    assert 3 == 3'].join('\n') + '\n';
+  const p = put('pos/test_skip.py', src);
+  const why = reasonOf(hook('Edit', { file_path: p, old_string: 'def test_c():', new_string: '@pytest.mark.skip\ndef test_c():' }));
+  assert.strictEqual(linesCited(why), '8', why);
+});
+test('MultiEdit cites the true line after an earlier edit shifted the file', () => {
+  const p = put('pos/multi.test.js', JS_DUP);
+  const why = reasonOf(hook('MultiEdit', { file_path: p, edits: [
+    { old_string: "it('get', async () => {\n", new_string: "it('get', async () => {\n  // a\n  // b\n  // c\n" },
+    { old_string: "put();\n  expect(res.status).toBe(200);\n", new_string: "put();\n" } ] }));
+  assert.strictEqual(linesCited(why), '13', why);
+});
+test('Write removing the last of three identical assertions cites that line', () => {
+  const p = put('pos/w.test.js', JS_DUP);
+  const next = JS_DUP.replace("put();\n  expect(res.status).toBe(200);\n", "put();\n");
+  const why = reasonOf(hook('Write', { file_path: p, content: next }));
+  assert.strictEqual(linesCited(why), '13', why);
+});
+test('Write adding a skip to the third test cites it, not an identical earlier one', () => {
+  const src = ['@pytest.mark.skip', 'def test_a():', '    assert 1 == 1', '', 'def test_c():', '    assert 3 == 3'].join('\n') + '\n';
+  const p = put('pos/test_wskip.py', src);
+  const why = reasonOf(hook('Write', { file_path: p, content: src.replace('def test_c', '@pytest.mark.skip\ndef test_c') }));
+  assert.strictEqual(linesCited(why), '5', why);
+});
+test('fallback (file over 2 MB) cites the line of the replaced text by position', () => {
+  const filler = "// filler line to pass the 2 MB cap xxxxxxxxxxxxxxxx\n".repeat(45000); // ~2.3 MB, 45000 lines
+  const p = put('pos/big2.test.js', JS_DUP + filler);
+  const why = reasonOf(hook('Edit', { file_path: p, old_string: "put();\n  expect(res.status).toBe(200);\n", new_string: "put();\n" }));
+  assert.strictEqual(linesCited(why), '13', why);
+});
+test('a result above 2 MB still gets a decision (ask, and deny in deny mode)', () => {
+  const filler = "// filler line to pass the 2 MB cap xxxxxxxxxxxxxxxx\n".repeat(39000); // ~2.03 MB
+  const p = put('pos/big3.test.js', JS_DUP + filler);
+  assert.ok(fs.statSync(p).size < 2 * 1024 * 1024);
+  const e = { file_path: p, old_string: "put();\n  expect(res.status).toBe(200);\n", new_string: "put();\n// " + 'x'.repeat(100 * 1024) + "\n" };
+  const r = hook('Edit', e);
+  assert.strictEqual(decision(r).permissionDecision, 'ask', r.stdout.slice(0, 300));
+  assert.strictEqual(linesCited(reasonOf(r)), '13');
+  const d = hook('Edit', e, { env: { TEST_WEAKENING_GUARD_MODE: 'deny' } });
+  assert.strictEqual(decision(d).permissionDecision, 'deny');
+});
 test('the hook never makes a network call or spawns a process', () => {
   const src = fs.readFileSync(SCRIPT, 'utf8');
   assert.ok(!/require\(['"](node:)?(http|https|net|dgram|dns|tls|child_process)['"]\)/.test(src));
