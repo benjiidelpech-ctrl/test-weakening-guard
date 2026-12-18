@@ -369,6 +369,53 @@ test('a Write over a file larger than 8 MB says it did not analyse it', () => {
   const m = notice(hook('Write', { file_path: p, content: "it.skip('a', () => {});\n" }));
   assert.ok(/not analysed: file larger than 8 MB/.test(m), m);
 });
+function fourBlocks(rel) {
+  const blk = (n) => `it('case ${n}', async () => {\n  const res = await get(${n});\n  expect(res.status).toBe(200);\n});\n`;
+  return put(rel, [1, 2, 3, 4].map(blk).join('\n'));
+}
+const LINE200 = '  expect(res.status).toBe(200);\n';
+const reasonOf = (r) => { const d = decision(r); assert.ok(d, 'expected a decision'); return d.permissionDecisionReason; };
+test('replace_all removing 4 identical assertions: exact count and every line cited', () => {
+  const p = fourBlocks('ra/api.test.js');
+  const why = reasonOf(hook('Edit', { file_path: p, old_string: LINE200, new_string: '', replace_all: true }));
+  assert.ok(/assertions removed \(4 fewer\)/.test(why), why);
+  assert.ok(/api\.test\.js:3,8,13,18/.test(why), why);
+});
+test('replace_all false on the same input stays at 1 removed', () => {
+  const p = fourBlocks('ra/b.test.js');
+  const why = reasonOf(hook('Edit', { file_path: p, old_string: LINE200 + '});\n\nit(\'case 2\'', new_string: '});\n\nit(\'case 2\'' }));
+  assert.ok(/assertions removed \(1 fewer\)/.test(why), why);
+});
+test('replace_all it( -> it.skip( adds 4 skips, all cited', () => {
+  const p = fourBlocks('ra/c.test.js');
+  const why = reasonOf(hook('Edit', { file_path: p, old_string: "it('case", new_string: "it.skip('case", replace_all: true }));
+  assert.ok(/c\.test\.js:1,6,11,16/.test(why), why);
+});
+test('MultiEdit: replace_all removal followed by 2 added assertions is still caught (4 -> 2)', () => {
+  const p = fourBlocks('ra/d.test.js');
+  const why = reasonOf(hook('MultiEdit', { file_path: p, edits: [
+    { old_string: LINE200, new_string: '', replace_all: true },
+    { old_string: "it('case 1', async () => {\n  const res = await get(1);\n", new_string: "it('case 1', async () => {\n  const res = await get(1);\n  expect(res).toBeTruthy();\n  expect(res.ok).toBe(true);\n" },
+  ] }));
+  assert.ok(/assertions removed \(2 fewer\)/.test(why), why);
+});
+test('over 8 MB, replace_all: count is qualified and the missing line is said', () => {
+  const p = bigTestFile('ra/e.test.js');
+  const why = reasonOf(hook('Edit', { file_path: p, old_string: "  expect(2).toBe(2);\n", new_string: '', replace_all: true }));
+  assert.ok(/occurrences not counted/.test(why), why);
+  assert.ok(!/\(1 fewer\)/.test(why), why);
+  assert.ok(/line not shown: file over 8 MB not read/.test(why), why);
+  const mx = reasonOf(hook('MultiEdit', { file_path: p, edits: [
+    { old_string: "  expect(2).toBe(2);\n", new_string: '', replace_all: true },
+    { old_string: "it('a'", new_string: "it('a'; expect(1);expect(2" }] }));
+  assert.ok(/occurrences not counted/.test(mx), mx);
+});
+test('over 8 MB without replace_all keeps the plain count and still says the line is missing', () => {
+  const p = bigTestFile('ra/f.test.js');
+  const why = reasonOf(hook('Edit', { file_path: p, old_string: "  expect(2).toBe(2);\n", new_string: '' }));
+  assert.ok(/\(1 fewer\)/.test(why), why);
+  assert.ok(/line not shown: file over 8 MB not read/.test(why), why);
+});
 test('the hook never makes a network call or spawns a process', () => {
   const src = fs.readFileSync(SCRIPT, 'utf8');
   assert.ok(!/require\(['"](node:)?(http|https|net|dgram|dns|tls|child_process)['"]\)/.test(src));

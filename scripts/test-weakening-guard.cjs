@@ -213,27 +213,89 @@ function analyseFileChange(toolName, input, cwd) {
     return findings;
   }
 
-  // Edit and MultiEdit: compare old_string with new_string (cumulatively for MultiEdit).
+  // Edit and MultiEdit.
   const edits = toolName === 'MultiEdit' ? (Array.isArray(input.edits) ? input.edits : []) : [input];
   const pairs = edits.filter((e) => e && typeof e.old_string === 'string' && typeof e.new_string === 'string');
   if (!pairs.length) return [];
-  const oldAll = pairs.map((e) => e.old_string).join('\n');
-  const newAll = pairs.map((e) => e.new_string).join('\n');
-  if (oldAll.length > MAX_ANALYSE || newAll.length > MAX_ANALYSE) { notices.push(`${shown}: not analysed: file larger than 2 MB`); return []; }
-  for (const f of analysePair(oldAll, newAll, kinds)) {
-    // Report the first edit that contributes to this finding.
-    let at = pairs[0], loc = locate(f, at.old_string, at.new_string);
-    for (const e of pairs) {
-      const sub = analysePair(e.old_string, e.new_string, kinds).find((x) => x.rule.split(' (')[0] === f.rule.split(' (')[0]);
-      if (sub) { at = e; loc = locate(sub, e.old_string, e.new_string); break; }
+
+  // Preferred path: the file is readable, so apply the edits for real (in order, replace_all honoured)
+  // and compare the file before and after. Exact counts, true line numbers.
+  if (disk !== null && disk.length <= MAX_ANALYSE) {
+    const after = applyEdits(disk, pairs);
+    if (after !== null) {
+      if (after.length > MAX_ANALYSE) { notices.push(`${shown}: not analysed: file larger than 2 MB`); return []; }
+      for (const f of analysePair(disk, after, kinds)) {
+        const loc = locateAll(f, disk, after);
+        findings.push({ file: shown, line: loc.index + 1, lines: loc.lines.map((i) => i + 1), rule: f.rule, snippet: loc.snippet });
+      }
+      return findings;
     }
-    // The change itself is analysed; the file is only read to quote a line number.
-    // Above 8 MB it is not read, so no line number is quoted.
-    let base = 1;
-    if (disk !== null) { const pos = disk.indexOf(at.old_string); if (pos >= 0) base = lineOf(disk, pos); }
-    findings.push({ file: shown, line: bigFile ? null : base + loc.index, rule: f.rule, snippet: loc.snippet });
+  }
+
+  // Fallback: the file cannot be applied against (over 2 MB, over 8 MB, missing, or old_string not found).
+  // Compare old_string with new_string. A replace_all edit hits an unknown number of places, so
+  // it is analysed alone and its count is said to be per occurrence.
+  const groups = [];
+  const plain = pairs.filter((e) => !e.replace_all);
+  if (plain.length) groups.push({ list: plain, all: false });
+  for (const e of pairs) if (e.replace_all) groups.push({ list: [e], all: true });
+  for (const g of groups) {
+    const oldAll = g.list.map((e) => e.old_string).join('\n');
+    const newAll = g.list.map((e) => e.new_string).join('\n');
+    if (oldAll.length > MAX_ANALYSE || newAll.length > MAX_ANALYSE) { notices.push(`${shown}: not analysed: file larger than 2 MB`); continue; }
+    for (const f of analysePair(oldAll, newAll, kinds)) {
+      let at = g.list[0], loc = locate(f, at.old_string, at.new_string);
+      for (const e of g.list) {
+        const sub = analysePair(e.old_string, e.new_string, kinds).find((x) => x.rule.split(' (')[0] === f.rule.split(' (')[0]);
+        if (sub) { at = e; loc = locate(sub, e.old_string, e.new_string); break; }
+      }
+      let rule = f.rule;
+      if (g.all) {
+        rule = /^assertions removed \((\d+) fewer\)$/.test(rule)
+          ? rule.replace(/\((\d+) fewer\)/, '($1 fewer per occurrence; occurrences not counted)')
+          : `${rule} (per occurrence; occurrences not counted)`;
+      }
+      const out = { file: shown, rule, snippet: loc.snippet };
+      if (bigFile) { out.line = null; out.note = 'line not shown: file over 8 MB not read'; }
+      else {
+        let base = 1;
+        if (disk !== null) { const pos = disk.indexOf(at.old_string); if (pos >= 0) base = lineOf(disk, pos); }
+        out.line = base + loc.index;
+      }
+      findings.push(out);
+    }
   }
   return findings;
+}
+
+// Applies Edit / MultiEdit replacements to `text`, in order. Returns null if one old_string is not found.
+function applyEdits(text, pairs) {
+  let cur = text;
+  for (const e of pairs) {
+    if (e.old_string === '') return null;
+    const at = cur.indexOf(e.old_string);
+    if (at === -1) return null;
+    if (e.replace_all) cur = cur.split(e.old_string).join(e.new_string);
+    else cur = cur.slice(0, at) + e.new_string + cur.slice(at + e.old_string.length);
+  }
+  return cur;
+}
+
+// Like locate(), but returns every concerned line: the lines whose text lost (old side) or gained (new side)
+// occurrences, as many as the net change.
+function locateAll(f, oldText, newText) {
+  const first = locate(f, oldText, newText);
+  const side = f.side === 'old' ? oldText : newText, other = f.side === 'old' ? newText : oldText;
+  const lines = codeLines(side), otherLines = codeLines(other);
+  const idx = lineIndexes(lines, f.probe);
+  const count = (arr) => { const m = new Map(); for (const l of arr) { const k = l.trim(); m.set(k, (m.get(k) || 0) + 1); } return m; };
+  const mine = count(idx.map((i) => lines[i])), theirs = count(otherLines.filter((l, i) => lineIndexes([l], f.probe).length));
+  const budget = new Map();
+  for (const [k, v] of mine) budget.set(k, Math.max(0, v - (theirs.get(k) || 0)));
+  const out = [];
+  for (const i of idx) { const k = lines[i].trim(); if (budget.get(k) > 0) { out.push(i); budget.set(k, budget.get(k) - 1); } }
+  if (!out.length) return { index: first.index, lines: [first.index], snippet: first.snippet };
+  return { index: out[0], lines: out, snippet: lines[out[0]].trim().slice(0, 90) };
 }
 
 // ------------------------------------------------------------------ Bash: rm / git rm / mv of test files
@@ -307,7 +369,8 @@ function main() {
     }
     return;
   }
-  const lines = findings.map((f) => `- ${f.file}${f.line ? ':' + f.line : ''}  [${f.rule}]${f.snippet ? '  ' + f.snippet : ''}`);
+  const where = (f) => (f.lines && f.lines.length > 1 ? ':' + f.lines.join(',') : f.line ? ':' + f.line : '');
+  const lines = findings.map((f) => `- ${f.file}${where(f)}  [${f.rule}]${f.note ? '  (' + f.note + ')' : ''}${f.snippet ? '  ' + f.snippet : ''}`);
   const decision = mode === 'deny' ? 'deny' : 'ask';
   const reason = `${NAME}: this change weakens tests:\n${lines.join('\n')}\n` +
     (decision === 'ask'

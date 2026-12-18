@@ -100,10 +100,11 @@ A path counts as a test file when it is under `test/`, `tests/`, `__tests__/`, `
 
 Details that matter:
 
-- **Edit** compares `old_string` with `new_string`. **Write** compares the file on disk with the new content (a brand-new file has nothing to compare and passes). **MultiEdit** adds up all its edits, so moving an assertion from one edit to another is not a loss.
+- **Edit** and **MultiEdit**: when the file can be read (up to 2 MB), the hook applies the edits to it in order, `replace_all` included, and compares the file before and after. The count is exact and every concerned line is cited, so moving an assertion from one edit to another is not a loss, and a `replace_all` that removes four identical assertions reports `4 fewer` on four lines. **Write** compares the file on disk with the new content (a brand-new file has nothing to compare and passes).
+- **`replace_all` when the file cannot be applied against** (over 2 MB, over 8 MB, or `old_string` not found): the number of occurrences is unknown, so the hook does not guess it. It compares `old_string` with `new_string` for that edit alone and words the result as per occurrence, for example `assertions removed (1 fewer per occurrence; occurrences not counted)`. The decision (`ask` or `deny`) is kept. Above 8 MB the file is not read at all, so no line is shown and the output says `line not shown: file over 8 MB not read`.
 - **Comments count for nothing.** A comment that mentions `skip` is not a marker, and an assertion turned into a comment is a removed assertion.
 - **Refactors pass.** Adding tests, adding assertions, renaming, or restructuring while keeping the number of assertions does not trigger anything. Removing a skip does not either.
-- **Decision.** The default is `ask`: Claude Code shows you the reason (file, line, rule) and you approve or refuse. Claude cannot approve for itself. Set `TEST_WEAKENING_GUARD_MODE=deny` to refuse outright (Claude sees the reason and must fix the code instead), or `TEST_WEAKENING_GUARD_MODE=off` to switch the hook off.
+- **Decision.** The default is `ask`: Claude Code shows you the reason (file, line when known, rule) and you approve or refuse. Claude cannot approve for itself. Set `TEST_WEAKENING_GUARD_MODE=deny` to refuse outright (Claude sees the reason and must fix the code instead), or `TEST_WEAKENING_GUARD_MODE=off` to switch the hook off.
 - **It never blocks by accident.** Any internal error exits 0 with no decision. A call outside the rules produces no output at all.
 
 ### What "ask" does, according to the official documentation
