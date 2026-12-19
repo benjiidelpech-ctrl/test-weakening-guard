@@ -124,7 +124,7 @@ Output format and decision values are those documented at https://code.claude.co
 - It sees only edits made through `Edit`, `Write`, `MultiEdit` and the Bash commands `rm`, `git rm`, `unlink`, `mv`, `git mv`. A test changed by `sed -i`, a redirect (`> file`), a script or a code generator is not seen.
 - Changing an expected value (`assert f(1) == 2` to `== 3`) keeps the same number of assertions and is **not** detected. Replacing an assertion with a weaker one (`assertEquals` to `assertNotNull`) is not detected either.
 - Counting is by pattern, not by parsing the language. Unusual assertion libraries (custom `check(...)` helpers) are not counted. Commented-out code inside multi-line block comments or strings can be miscounted.
-- Coverage thresholds are found by key (`fail_under`, `--cov-fail-under`, `target`, and the `statements`/`branches`/`functions`/`lines` keys). An edit whose text does not include the key line is not seen.
+- Coverage thresholds are found by key (`fail_under`, `--cov-fail-under`, `target`, and the `statements`/`branches`/`functions`/`lines` keys). An edit whose text does not include the key line is not seen. Thresholds are paired by key and by enclosing block (`global`, a path), so reordering them is never a lowering. When the pairing is not unique (the same key twice in a block), only a drop that holds under every possible pairing is reported.
 - Test files are recognised by path and name only. A test in an unusual location or with an unusual name is not covered.
 
 ## Test

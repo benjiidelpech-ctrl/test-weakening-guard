@@ -109,10 +109,44 @@ const THRESHOLD_RE = [
   /\btarget\s*:\s*['"]?(\d+(?:\.\d+)?)/g,
   /\b(?:statements|branches|functions|lines)['"]?\s*:\s*(\d+(?:\.\d+)?)/g,
 ];
+// Every threshold as { name, scope, v }. The name is the key (fail_under, target, lines, ...); the scope is the chain
+// of keys of the enclosing braces (global, a path), so the same key in two blocks stays two thresholds.
 function thresholds(lines) {
+  const text = lines.join('\n');
+  const scopeAt = [];
+  const stack = [];
+  for (let i = 0; i < text.length; i++) {
+    scopeAt[i] = stack.join('>');
+    if (text[i] === '{') { const m = /([\w'"./@*-]+)['"]?\s*:\s*$/.exec(text.slice(Math.max(0, i - 120), i)); stack.push(m ? m[1] : '?'); }
+    else if (text[i] === '}') stack.pop();
+  }
   const out = [];
-  for (const l of lines) for (const r of THRESHOLD_RE) { r.lastIndex = 0; let m; while ((m = r.exec(l))) out.push(parseFloat(m[1])); }
+  for (const r of THRESHOLD_RE) {
+    const re = new RegExp(r.source, 'g'); let m;
+    while ((m = re.exec(text))) {
+      const name = /^fail[_-]under/.test(m[0]) ? 'fail_under' : m[0].split(/['"\s:]/)[0].replace(/^\W+/, '');
+      out.push({ name, scope: scopeAt[m.index] || '', v: parseFloat(m[1]) });
+    }
+  }
   return out;
+}
+// True only when a threshold was removed or lowered under EVERY way of pairing the old and the new ones. Thresholds
+// are paired by name and scope. When that pairing is not unique (same key twice in a scope, scopes that differ between
+// the two texts), the values of the same name are compared sorted: no pairing can then be guessed against the author.
+function thresholdsLowered(to, tn) {
+  const byName = (list) => { const m = new Map(); for (const t of list) (m.get(t.name) || m.set(t.name, []).get(t.name)).push(t); return m; };
+  const newBy = byName(tn);
+  for (const [name, olds] of byName(to)) {
+    const news = newBy.get(name) || [];
+    if (news.length < olds.length) return true; // removed
+    const keyed = (l) => { const k = new Map(); for (const t of l) k.set(t.scope, (k.get(t.scope) || []).concat(t.v)); return k; };
+    const ko = keyed(olds), kn = keyed(news);
+    const unique = [...ko.values()].every((v) => v.length === 1) && [...kn.values()].every((v) => v.length === 1) && [...ko.keys()].every((k) => kn.has(k));
+    if (unique) { for (const [k, [v]] of ko) if (kn.get(k)[0] < v) return true; continue; }
+    const so = olds.map((t) => t.v).sort((x, y) => y - x), sn = news.map((t) => t.v).sort((x, y) => y - x);
+    if (so.some((v, i) => sn[i] < v)) return true;
+  }
+  return false;
 }
 
 // Returns findings for one (old, new) text pair. `kinds` says which families of rules apply to the file.
@@ -134,11 +168,7 @@ function analysePair(oldText, newText, kinds) {
     if (countMatches(n, [PASS_NO_TESTS_RE]) > countMatches(o, [PASS_NO_TESTS_RE])) found.push({ rule: '--passWithNoTests added', delta: 1, probe: [PASS_NO_TESTS_RE], side: 'new' });
     if (countMatches(n, [DESELECT_RE]) > countMatches(o, [DESELECT_RE])) found.push({ rule: '--deselect added', delta: 1, probe: [DESELECT_RE], side: 'new' });
     if (countMatches(n, [IGNORE_RE]) > countMatches(o, [IGNORE_RE])) found.push({ rule: '--ignore of tests added', delta: 1, probe: [IGNORE_RE], side: 'new' });
-    const to = thresholds(o), tn = thresholds(n);
-    let lowered = false;
-    if (to.length && tn.length < to.length) lowered = true;
-    else if (to.length && tn.length === to.length) lowered = tn.some((v, i) => v < to[i]);
-    else if (to.length && tn.length > to.length) lowered = Math.min(...tn) < Math.min(...to);
+    const lowered = thresholdsLowered(thresholds(o), thresholds(n));
     if (lowered) found.push({ rule: 'coverage threshold lowered or removed', delta: -1, probe: THRESHOLD_RE.map((r) => new RegExp(r.source, 'g')), side: 'new' });
   }
   return found;

@@ -755,6 +755,99 @@ test('1.0.6 property: removal of one assertion combined with a re-indent / wrap 
   console.log(`# property 1.0.6: ${cases} cases, ${hidden} with no line shown`);
   assert.ok(hidden * 4 <= cases, `too many cases without a line: ${hidden}/${cases}`);
 });
+// ---------------------------------------------------------------- 1.0.8: thresholds are compared by name and scope, not by position
+const rng8 = (seed) => () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+const shuffle8 = (r, a) => { const b = a.slice(); for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; } return b; };
+const KEYS8 = ['lines', 'branches', 'functions', 'statements'];
+// scopes: [{ name, thr: [[key, value], ...] }] rendered as a multi-line jest coverageThreshold
+const jest8 = (scopes) => 'module.exports = {\n  coverageThreshold: {\n' + scopes.map((s) => `    ${s.name}: {\n${s.thr.map(([k, v]) => `      ${k}: ${v},\n`).join('')}    },\n`).join('') + '  },\n};\n';
+const oneLine8 = (thr) => `module.exports = { coverageThreshold: { global: { ${thr.map(([k, v]) => `${k}: ${v}`).join(', ')} } } };\n`;
+const apply8 = (p, oldT, newT, tool) => decision(hook(tool, tool === 'Write' ? { file_path: p, content: newT } : { file_path: p, old_string: oldT, new_string: newT }));
+test('1.0.8 the example from the qualification: the same two thresholds in another order are not a lowering', () => {
+  const p = put('p8/ex/jest.config.js', oneLine8([['lines', 80], ['branches', 70]]));
+  silent(apply8(p, oneLine8([['lines', 80], ['branches', 70]]), oneLine8([['branches', 70], ['lines', 80]]), 'Write'));
+  const q = put('p8/ex2/jest.config.js', 'coverageThreshold: { global: { lines: 80, branches: 70 } }\n');
+  silent(edit(q, '{ lines: 80, branches: 70 }', '{ branches: 70, lines: 80 }'));
+});
+test('1.0.8 a threshold lowered while the keys are moved is reported on the line that holds it', () => {
+  const p = put('p8/mv/jest.config.js', oneLine8([['lines', 80], ['branches', 70]]));
+  const nu = oneLine8([['branches', 60], ['lines', 80]]);
+  for (const tool of ['Write', 'Edit']) {
+    const why = reasonOf(hook(tool, tool === 'Write' ? { file_path: p, content: nu } : { file_path: p, old_string: oneLine8([['lines', 80], ['branches', 70]]), new_string: nu }));
+    assert.ok(/coverage threshold lowered or removed/.test(why), why);
+    assert.deepStrictEqual(citedOf(why), [1], why);
+  }
+  // removal of a named threshold is still reported, even when another one was added
+  const r = put('p8/rm/jest.config.js', oneLine8([['lines', 80], ['branches', 70]]));
+  asks(apply8(r, oneLine8([['lines', 80], ['branches', 70]]), oneLine8([['lines', 80], ['functions', 90]]), 'Write'), 'coverage');
+});
+test('1.0.8 same key in two scopes: scopes are compared by name, a swap of the blocks is not a lowering', () => {
+  const a = [{ name: 'global', thr: [['lines', 80], ['branches', 70]] }, { name: "'./src/api/'", thr: [['lines', 95], ['branches', 90]] }];
+  const p = put('p8/sc/jest.config.js', jest8(a));
+  silent(apply8(p, jest8(a), jest8([a[1], a[0]]), 'Write'));
+  silent(apply8(p, jest8(a), jest8([{ ...a[1], thr: a[1].thr.slice().reverse() }, { ...a[0], thr: a[0].thr.slice().reverse() }]), 'Write'));
+  // the global block lowered while the other one is untouched: reported
+  const low = [{ name: 'global', thr: [['lines', 60], ['branches', 70]] }, a[1]];
+  asks(apply8(p, jest8(a), jest8([low[1], low[0]]), 'Write'), 'coverage');
+});
+test('1.0.8 same key in two scopes: values swapped between the scopes lower one of them and are reported', () => {
+  const a = [{ name: 'global', thr: [['lines', 80]] }, { name: "'./src/api/'", thr: [['lines', 95]] }];
+  const b = [{ name: 'global', thr: [['lines', 95]] }, { name: "'./src/api/'", thr: [['lines', 80]] }];
+  const p = put('p8/swapv/jest.config.js', jest8(a));
+  asks(apply8(p, jest8(a), jest8(b), 'Write'), 'coverage');
+  asks(apply8(p, jest8(a), jest8([b[1], b[0]]), 'Write'), 'coverage');
+});
+test('1.0.8 property: permuting keys never produces a report; lowering one threshold while moving it is always reported on its line', () => {
+  const r = rng8(20261219);
+  let silentCases = 0, lowCases = 0;
+  for (let n = 0; n < 40; n++) {
+    const nScopes = 1 + Math.floor(r() * 2);
+    const scopes = Array.from({ length: nScopes }, (_, s) => ({
+      name: s === 0 ? 'global' : `'./src/m${s}/'`,
+      thr: shuffle8(r, KEYS8).slice(0, 2 + Math.floor(r() * 3)).map((k) => [k, 50 + Math.floor(r() * 46)]),
+    }));
+    const oldT = jest8(scopes);
+    const p = put(`p8/prop/${n}/jest.config.js`, oldT);
+    const permuted = shuffle8(r, scopes.map((s) => ({ ...s, thr: shuffle8(r, s.thr) })));
+    for (const tool of ['Write', 'Edit']) { silent(apply8(p, oldT, jest8(permuted), tool)); silentCases++; }
+    // lower exactly one threshold and permute everything
+    const si = Math.floor(r() * scopes.length), ki = Math.floor(r() * scopes[si].thr.length);
+    const lowered = scopes.map((s, i) => ({ ...s, thr: s.thr.map(([k, v], j) => (i === si && j === ki ? [k, v - 1 - Math.floor(r() * 20)] : [k, v])) }));
+    const newT = jest8(shuffle8(r, lowered.map((s) => ({ ...s, thr: shuffle8(r, s.thr) }))));
+    const [lk, lv] = lowered[si].thr[ki];
+    for (const tool of ['Write', 'Edit']) {
+      const why = reasonOf(hook(tool, tool === 'Write' ? { file_path: p, content: newT } : { file_path: p, old_string: oldT, new_string: newT }));
+      assert.ok(/coverage threshold lowered or removed/.test(why), `${tool} #${n}: ${why}`);
+      const got = citedOf(why);
+      assert.ok(got && got.length === 1 && newT.split('\n')[got[0] - 1].trim() === `${lk}: ${lv},`, `${tool} #${n}: cited ${got}, expected the line "${lk}: ${lv},"\n${why}`);
+      lowCases++;
+    }
+  }
+  assert.ok(silentCases >= 80 && lowCases >= 80, `${silentCases}/${lowCases}`);
+  console.log(`# property 1.0.8: ${silentCases} permutations silent, ${lowCases} lowerings reported on their line`);
+});
+test('1.0.8 a threshold whose scope cannot be matched is never accused by guess: a swap between two unnamed-scope targets stays silent', () => {
+  const p = put('p8/cc/codecov.yml', 'coverage:\n  status:\n    project:\n      target: 90%\n    patch:\n      target: 80%\n');
+  silent(edit(p, '      target: 90%\n    patch:\n      target: 80%\n', '      target: 80%\n    patch:\n      target: 90%\n'));
+  // but a drop that holds under every possible pairing is still reported
+  asks(edit(p, '      target: 90%\n    patch:\n      target: 80%\n', '      target: 50%\n    patch:\n      target: 80%\n'), 'coverage');
+});
+// MEC-02: the documented command must run the tests on every Node version, and zero tests is a failure
+test('1.0.8 test-fast.sh: 0 tests executed is a failure, whatever the Node version', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'twg-fast-'));
+  fs.copyFileSync(path.join(__dirname, '..', 'test-fast.sh'), path.join(dir, 'test-fast.sh'));
+  fs.mkdirSync(path.join(dir, 'test'));
+  const env = { ...process.env }; delete env.NODE_TEST_CONTEXT; // else the inner node --test thinks it is nested and runs nothing
+  const run = () => spawnSync('bash', [path.join(dir, 'test-fast.sh')], { encoding: 'utf8', input: '', env });
+  const empty = run();
+  assert.notStrictEqual(empty.status, 0, 'no test file at all must fail: ' + empty.stdout);
+  fs.writeFileSync(path.join(dir, 'test', 'guard.test.cjs'), "require('node:test')('x', () => {});\n");
+  const one = run();
+  assert.strictEqual(one.status, 0, one.stdout + one.stderr);
+  fs.writeFileSync(path.join(dir, 'test', 'guard.test.cjs'), "require('node:test').skip('x', () => {});\n");
+  const skipped = run();
+  assert.notStrictEqual(skipped.status, 0, 'only skipped tests = 0 executed must fail: ' + skipped.stdout);
+});
 test('the hook never makes a network call or spawns a process', () => {
   const src = fs.readFileSync(SCRIPT, 'utf8');
   assert.ok(!/require\(['"](node:)?(http|https|net|dgram|dns|tls|child_process)['"]\)/.test(src));
